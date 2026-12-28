@@ -24,6 +24,7 @@ Rule kinds:
 """
 from __future__ import annotations
 
+import copy
 import fnmatch
 import posixpath
 import re
@@ -71,6 +72,23 @@ def _reads(command: str, pattern: str) -> bool:
             or f"{command} ".startswith(f"{pattern} "))
 
 
+def _regex_error(pattern: str) -> str | None:
+    """Why `pattern` is not a regex, or None when it is one."""
+    try:
+        re.compile(pattern)
+    except (re.error, OverflowError) as exc:    # `a{99999999999}` overflows
+        return str(exc)
+    return None
+
+
+def _regex_hits(pattern: str, forms, flags: int = 0) -> bool:
+    """Whether the regex reading of `pattern` matches any of `forms`. A glob
+    such as `*/deploy` is not a regex and has no such reading: raising here
+    crashed every command the rule does not match."""
+    return (_regex_error(pattern) is None
+            and any(re.search(pattern, form, flags) for form in forms))
+
+
 @dataclass(frozen=True)
 class Rule:
     kind: str
@@ -89,16 +107,30 @@ class Rule:
         `x`, which for a regex pattern like `ecdsafail\\s+submit` produced a
         probe the rule could not match -- and reported a WORKING rule as broken.
         That is the H138 shape in miniature: a false alarm trains the reader to
-        skip the real ones. Declare `example` when in doubt."""
+        skip the real ones. Declare `example` when in doubt.
+
+        A pattern that is not a regex is no proof of itself: `bin/(submit|send`
+        equals its own text and refuses nothing anyone types. It is tried only
+        as the glob it is read as, with the wildcards filled in and without the
+        punctuation that only means something to a regex."""
         if self.example:
             return (self.example,)
         pattern = self.pattern
+        if self.regex_error():
+            filled = re.sub(r"\[([^]])[^]]*\]", r"\1", pattern)
+            return (re.sub(r"[\\()|^$+{}[]", "", re.sub(r"[*?]", "x", filled)),)
         return tuple(dict.fromkeys([
             pattern,
             pattern.replace("*", "x"),
             pattern.replace(r"\s+", " ").replace(r"\s*", "").replace("*", "x"),
             re.sub(r"\\[sdw][+*?]?", " ", pattern).replace("*", "x").strip(),
         ]))
+
+    def regex_error(self) -> str | None:
+        """Why the pattern has no regex reading, for a kind that has one."""
+        if self.kind == "never_push_remotes":
+            return None         # a glob only
+        return _regex_error(self.pattern)
 
     def describe(self) -> str:
         return f"[{self.kind}] {self.pattern} -- {self.reason}"
@@ -119,7 +151,8 @@ class Policy:
 
         Matched as a glob and, if that never hits, as a regex -- the same
         dual reading check_command gives human_only, so a rule written as a
-        regex is enforced, not silently inert (H24).
+        regex is enforced, not silently inert (H24). A glob that is not a
+        regex (`*.pem`) has the first reading only.
         """
         hits = []
         for path in paths:
@@ -127,7 +160,7 @@ class Policy:
             for rule in self.forbidden_paths:
                 if (fnmatch.fnmatch(norm, rule.pattern)
                         or norm.startswith(rule.pattern.rstrip("*").rstrip("/") + "/")
-                        or re.search(rule.pattern, norm)):
+                        or _regex_hits(rule.pattern, [norm])):
                     hits.append((norm, rule))
         if hits:
             raise PolicyError(
@@ -150,6 +183,7 @@ class Policy:
         too, so a rule written as a regex can catch an alias or a wrapper script.
         The brief this generalises spells the evasion out -- "no aliases, no
         scripts that call it" -- so the check must not be a bare equality test.
+        A glob that is not a regex (`*/deploy`) has the other readings only.
 
         A rule also holds for the other spellings of its command: with paths
         shortened (`_spellings`) and case ignored, since macOS runs `bin/SUBMIT`
@@ -177,9 +211,9 @@ class Policy:
                     or _reads(explicit, _respell(rule.pattern.split())[2])
                     # Not folded into the next line: a pattern such as `[^a]`
                     # matches less when case is ignored.
-                    or re.search(rule.pattern, raw)
-                    or any(re.search(rule.pattern, form, re.IGNORECASE)
-                           for form in (raw, bare, typed))):
+                    or _regex_hits(rule.pattern, [raw])
+                    or _regex_hits(rule.pattern, [raw, bare, typed],
+                                   re.IGNORECASE)):
                 raise PolicyError(
                     f"refused: {raw!r} is human-only.\n  {rule.describe()}\n"
                     "  An agent may prepare and recommend this action, never take it.")
@@ -202,31 +236,29 @@ class Policy:
         its pattern is wrong, or because its enforcement was deleted -- reports
         here rather than passing quietly.
         """
-        def refuses(rule, check):
-            for probe in rule.probes():
-                if not probe:
-                    continue
-                try:
-                    check(probe)
-                except PolicyError:
-                    return True
-            return False
+        def report(kind, check, hint=""):
+            for rule in getattr(self, kind):
+                # The rule alone, or another one's refusal would pass for its.
+                alone = copy.copy(self)
+                setattr(alone, kind, [rule])
+                for probe in filter(None, rule.probes()):
+                    try:
+                        check(alone, probe)
+                    except PolicyError:
+                        break
+                else:
+                    error = rule.regex_error()
+                    failures.append(
+                        f"{kind} rule refuses nothing: {rule.describe()}"
+                        + (f"  (not a valid regex: {error}; read as a glob "
+                           "only. Fix it, or declare `example`)"
+                           if error else hint))
 
-        failures = []
-        for rule in self.forbidden_paths:
-            if not refuses(rule, lambda p: self.check_paths([p])):
-                failures.append(
-                    f"forbidden_paths rule refuses nothing: {rule.describe()}"
-                    "  (declare `example` if the pattern is a regex)")
-        for rule in self.never_push_remotes:
-            if not refuses(rule, self.check_push):
-                failures.append(
-                    f"never_push_remotes rule refuses nothing: {rule.describe()}")
-        for rule in self.human_only:
-            if not refuses(rule, self.check_command):
-                failures.append(
-                    f"human_only rule refuses nothing: {rule.describe()}"
-                    "  (declare `example` if the pattern is a regex)")
+        failures: list[str] = []
+        regex = "  (declare `example` if the pattern is a regex)"
+        report("forbidden_paths", lambda p, x: p.check_paths([x]), regex)
+        report("never_push_remotes", lambda p, x: p.check_push(x))
+        report("human_only", lambda p, x: p.check_command(x), regex)
         if self.spend_ceiling is not None:
             try:
                 self.check_spend(self.spend_ceiling + 0.01)

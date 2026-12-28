@@ -153,6 +153,75 @@ def test_the_dot_of_a_glob_is_not_dropped():
     assert _refuses("./b*", "./b.sh")
 
 
+@pytest.mark.parametrize("pattern, refused, allowed", [
+    ("*/deploy", ["bin/deploy", "bin//DEPLOY", "a/b/deploy"],
+     ["deploy", "bin/deployer", "ls bin"]),
+    ("*/deploy *", ["bin/deploy --now"], ["bin/deployer"]),
+    ("**/x/[ab]", ["bin/x/a"], ["bin/x/c"]),
+])
+def test_a_glob_that_is_not_a_regex_is_read_as_a_glob(pattern, refused, allowed):
+    """`*/deploy` raised `re.error` on every command it does not match."""
+    for command in refused:
+        assert _refuses(pattern, command)
+    for command in allowed:
+        assert not _refuses(pattern, command)
+
+
+def test_a_glob_that_is_not_a_regex_does_not_hide_the_next_rule():
+    policy = Policy.from_dict({"human_only": [
+        {"pattern": "*/deploy", "reason": "r"},
+        {"pattern": r"^send\s", "reason": "the second rule"}]})
+    with pytest.raises(PolicyError, match="the second rule"):
+        policy.check_command("send it")
+
+
+def test_a_forbidden_glob_that_is_not_a_regex_is_read_as_a_glob():
+    policy = Policy.from_dict({"forbidden_paths": [
+        {"pattern": "*.pem", "reason": "keys"}]})
+    policy.check_paths(["src/a.py"])
+    with pytest.raises(PolicyError, match="keys/a.pem"):
+        policy.check_paths(["src/a.py", "keys/a.pem"])
+    assert policy.selftest() == []
+
+
+@pytest.mark.parametrize("kind", ["human_only", "forbidden_paths"])
+@pytest.mark.parametrize("pattern", [
+    "bin/(submit|send", "bin/(submit|send *", r"*\.pem", "bin/[submit",
+    "bin/[z-a]", "+submit", "submit{99999999999999999999}"])
+def test_a_broken_regex_that_refuses_nothing_is_reported(kind, pattern):
+    """It equals its own text, which nobody types: that proved it before."""
+    spec = {"pattern": pattern, "reason": "r"}
+    failures = Policy.from_dict({kind: [spec]}).selftest()
+    assert len(failures) == 1
+    assert f"{kind} rule refuses nothing" in failures[0]
+    assert "not a valid regex" in failures[0]
+
+
+@pytest.mark.parametrize("pattern", ["*/deploy", "*/deploy *", "**/x/[ab]",
+                                     "*.pem", "?*/a", "*/[!a]b"])
+def test_a_working_glob_is_not_reported(pattern):
+    for kind in ("human_only", "forbidden_paths"):
+        assert Policy.from_dict(
+            {kind: [{"pattern": pattern, "reason": "r"}]}).selftest() == []
+
+
+def test_an_example_settles_whether_a_glob_works():
+    def failures(example):
+        return Policy.from_dict({"human_only": [{
+            "pattern": "*/deploy (prod)*(", "reason": "r",
+            "example": example}]}).selftest()
+    assert failures("bin/deploy (prod) (") == []
+    assert "refuses nothing" in failures("bin/deploy prod")[0]
+
+
+def test_another_rules_refusal_does_not_prove_a_rule():
+    policy = Policy.from_dict({"human_only": [
+        {"pattern": "submit", "reason": "works"},
+        {"pattern": "bin/(submit|send", "reason": "broken"}]})
+    failures = policy.selftest()
+    assert len(failures) == 1 and "-- broken" in failures[0]
+
+
 def test_forbidden_path_refused():
     with pytest.raises(PolicyError, match="forbidden_paths"):
         Policy.from_dict(SPEC).check_paths(["clone/results.tsv"])
