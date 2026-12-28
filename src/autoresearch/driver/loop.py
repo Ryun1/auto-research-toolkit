@@ -47,7 +47,7 @@ import shlex
 import time
 from dataclasses import dataclass, field
 
-from .. import attempts, preflight, render, scoring
+from .. import attempts, owned, preflight, render, scoring
 from .. import attempts as attempts_mod
 from .. import budget as budget_mod
 from .. import challenge as challenge_mod
@@ -62,7 +62,6 @@ from .. import states as states_mod
 from ..claims import Claims
 from ..entries import Applicability, Entry, Event, Result, Store
 from ..errors import AutoresearchError, BudgetExceeded
-from ..holdout import files as holdout_files
 from ..target_store import TargetStore
 from ..workspaces import Pool
 from .brain import Role, cost_value
@@ -1154,13 +1153,8 @@ class Coordinator:
 
         paths = self.config.paths
         from .. import evaluator as evaluator_mod
-        # The evaluator is coordinator-owned too (#36): a worker's declared
-        # output must never land on the files that score the next worker.
-        protected = (paths.entries, paths.claims, paths.runs,
-                     paths.iterations, paths.workspaces, paths.receipts,
-                     paths.holdout, *self.store.private,
-                     *(paths.root / name for name in evaluator_mod.files(self.config)),
-                     *(paths.root / name for name in holdout_files(self.config)))
+        # Taken before any worker runs, like the config it is read from.
+        protected = owned.paths(self.config)
 
         bases = {}
 

@@ -694,17 +694,17 @@ def _spelling(path: pathlib.Path) -> tuple[str, ...]:
     return tuple(fold(part) for part in path.parts)
 
 
-def _overlaps(target: pathlib.Path, owned: pathlib.Path) -> bool:
-    """Either path is the other or inside it, by whole components. Compared as
-    written and resolved: `BIN/measure` overlaps a `bin/measure` that is a
-    symlink out of the domain, also on a disk where only the exact name
-    resolves through the link."""
-    for a, b in ((target, owned), (target.resolve(), owned.resolve())):
-        a, b = _spelling(a), _spelling(b)
-        shorter = min(len(a), len(b))
-        if a[:shorter] == b[:shorter]:
-            return True
-    return False
+def _spellings(path: pathlib.Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """`path` as written and resolved. Both are compared: `BIN/measure` overlaps
+    a `bin/measure` that is a symlink out of the domain, also on a disk where
+    only the exact name resolves through the link."""
+    return _spelling(path), _spelling(path.resolve())
+
+
+def _overlaps(target, owned) -> bool:
+    """Either path is the other or inside it, by whole components. Both are
+    `_spellings`, so one output is resolved once for the whole owned set."""
+    return any(a[:len(b)] == b[:len(a)] for a, b in zip(target, owned, strict=True))
 
 
 def validate_output_path(root, name, lanes, protected=()) -> pathlib.Path:
@@ -719,7 +719,8 @@ def validate_output_path(root, name, lanes, protected=()) -> pathlib.Path:
             or lanes.classify(relative.as_posix()) != "findings"):
         raise SchemaError(f"unsafe or non-findings output {name!r}")
     target = root / relative
-    if any(_overlaps(target, pathlib.Path(path)) for path in protected):
+    spellings = _spellings(target)
+    if any(_overlaps(spellings, _spellings(pathlib.Path(path))) for path in protected):
         raise SchemaError(f"output overlaps coordinator state: {name!r}")
     if not target.resolve().is_relative_to(root.resolve()):
         raise SchemaError(f"output escapes owned root: {target}")
