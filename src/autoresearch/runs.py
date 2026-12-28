@@ -78,7 +78,9 @@ class RunRecord:
             raise SchemaError(
                 f"run record {self.id} is invalid:\n  - " + "\n  - ".join(problems))
 
-    def problems(self, goal=None) -> list[str]:
+    def problems(self, goal=None, *, superseded=False) -> list[str]:
+        """`superseded` marks a row from an earlier measurement epoch: a
+        metric the goal declared since could not have been measured then."""
         out = []
         if self.schema != SCHEMA:
             out.append(f"schema is {self.schema!r}, expected {SCHEMA!r}"
@@ -94,7 +96,7 @@ class RunRecord:
                 out.append(f"metric {name!r} is {value!r}, not a number")
         if goal is not None:
             missing = set(goal.metrics) - set(self.metrics)
-            if missing and self.status == OK:
+            if missing and self.status == OK and not superseded:
                 out.append(
                     f"status is {OK!r} but declared metric(s) {sorted(missing)} "
                     "are absent -- a passing run must measure what the goal is "

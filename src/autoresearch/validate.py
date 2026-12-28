@@ -1,9 +1,10 @@
-"""Validate-side conventions that are nudges, not failures.
+"""Validate-side checks: mostly conventions that are nudges, not failures.
 
-`cmd_validate` (cli.py) owns the problems that fail `ar validate`. This module
-holds the checks that must never change the exit code: a domain whose inbox
-doubles as an evidence store still validates clean -- the warning is a
-convention nudge printed alongside the problems, never counted as one.
+`cmd_validate` (cli.py) owns the problems that fail `ar validate`. Apart from
+`run_problems` and `cross_member_problems`, the checks here must never change
+the exit code: a domain whose inbox doubles as an evidence store still
+validates clean -- the warning is a convention nudge printed alongside the
+problems, never counted as one.
 """
 
 import pathlib
@@ -13,6 +14,23 @@ import pathlib
 #: handoff queue. Chosen above any plausible memo: the field corpora carry
 #: 95KB binaries in inbox/ and must keep validating clean.
 INBOX_WARN_BYTES = 64 * 1024
+
+
+def run_problems(config, rows) -> list[str]:
+    """`run <id>: <problem>` for every row, in ledger order.
+
+    A row from a superseded epoch is not asked for metrics the goal has gained
+    since: it was complete when measured and the ledger is append-only, so the
+    finding could never be cleared.
+    """
+    from . import epochs
+    try:
+        superseded = {id(row) for epoch in epochs.segment(config, rows)
+                      if not epoch.current for row in epoch.rows}
+    except Exception:                   # unknown epochs: hold every row to the goal
+        superseded = set()
+    return [f"run {row.id}: {p}" for row in rows
+            for p in row.problems(config.goal, superseded=id(row) in superseded)]
 
 
 def inbox_warnings(config) -> list[str]:
