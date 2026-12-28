@@ -271,3 +271,98 @@ def test_validate_names_rows_from_a_superseded_epoch_once(sandbox):
     sandbox_only_legacy = [r for r in read_all(sandbox.paths.runs)
                            if r.id == "legacy"]
     assert epochs.segment(sandbox, sandbox_only_legacy)[0].current
+
+
+# -- a goal that grew a metric ---------------------------------------------
+
+def _add_goal_metric(sandbox):
+    goal = sandbox.paths.root / "goal.yaml"
+    goal.write_text(goal.read_text().replace(
+        "  metrics:\n",
+        "  metrics:\n    extra:\n      field: extra\n      direction: minimise\n"))
+    assert _ar(sandbox, "render") == 0     # validate also checks the views
+    return DomainConfig.load(sandbox.paths.root)
+
+
+def _add_evaluator_metric(sandbox):
+    script = sandbox.paths.root / "bin/measure"
+    script.write_text(script.read_text().replace(
+        '"peak": float(peak)}', '"peak": float(peak), "extra": 1.0}'))
+
+
+def test_a_new_goal_metric_does_not_fail_superseded_rows(sandbox, capsys):
+    """A field domain added a metric to the goal and the evaluator; every row
+    of the old epoch then failed validate, in an append-only record."""
+    assert _ar(sandbox, "measure") == 0
+    config = _add_goal_metric(sandbox)
+    _add_evaluator_metric(config)
+    capsys.readouterr()
+    assert _ar(config, "validate") == 0, capsys.readouterr().out
+    assert _ar(config, "measure") == 0
+    capsys.readouterr()
+    assert _ar(config, "validate") == 0, capsys.readouterr().out
+
+
+def test_an_unpinned_row_is_superseded_once_pinned_rows_exist(sandbox, capsys):
+    config = _add_goal_metric(sandbox)
+    append(config.paths.runs / "s.jsonl", _row("legacy", 10.0, None, started=1))
+    new = _row("new", 900.0, evaluator.identity(config), started=2)
+    new.metrics["extra"] = 1.0
+    append(config.paths.runs / "s.jsonl", new)
+    assert _ar(config, "validate") == 0, capsys.readouterr().out
+
+
+def test_a_current_row_missing_a_goal_metric_still_fails(sandbox, capsys):
+    config = _add_goal_metric(sandbox)
+    append(config.paths.runs / "s.jsonl", _row("old", 10.0, "0ld", started=1))
+    append(config.paths.runs / "s.jsonl",
+           _row("new", 900.0, evaluator.identity(config), started=2))
+    assert _ar(config, "validate") == 1
+    out = capsys.readouterr().out
+    assert "run new: status is 'ok' but declared metric(s) ['extra']" in out
+    assert "run old:" not in out
+
+
+def test_a_superseded_all_zero_row_still_fails(sandbox, capsys):
+    zero = _row("old", 0.0, "0ld")
+    zero.metrics["peak"] = 0.0
+    append(sandbox.paths.runs / "s.jsonl", zero)
+    assert _ar(sandbox, "validate") == 1
+    assert "run old: status is 'ok' but every goal metric is zero" \
+        in capsys.readouterr().out
+
+
+def test_a_goal_metric_added_without_an_evaluator_change_still_fails(sandbox, capsys):
+    """Same instrument, same epoch: nothing was superseded."""
+    assert _ar(sandbox, "measure") == 0
+    config = _add_goal_metric(sandbox)
+    capsys.readouterr()
+    assert _ar(config, "validate") == 1
+    assert "['extra']" in capsys.readouterr().out
+
+
+def test_an_unreadable_epoch_keeps_validate_strict(sandbox):
+    """Not through the CLI: the generated views need the revision too, so
+    `ar validate` stops there first."""
+    from autoresearch import validate
+    script = sandbox.paths.root / "bin/bench"
+    script.write_text("#!/bin/sh\nexit 1\n")
+    script.chmod(0o755)
+    _declare(sandbox, 'benchmark_revision = "bin/bench"')
+    goal = sandbox.paths.root / "goal.yaml"
+    goal.write_text(goal.read_text().replace(
+        "  metrics:\n",
+        "  metrics:\n    extra:\n      field: extra\n      direction: minimise\n"))
+    config = DomainConfig.load(sandbox.paths.root)
+    [problem] = validate.run_problems(config, [_row("old", 10.0, "0ld")])
+    assert problem.startswith(
+        "run old: status is 'ok' but declared metric(s) ['extra']")
+
+
+def test_a_superseded_row_missing_a_metric_still_never_ranks(sandbox, store):
+    from autoresearch.runs import best_run, frontier
+    config = _add_goal_metric(sandbox)
+    append(config.paths.runs / "s.jsonl", _row("old", 10.0, "0ld"))
+    rows = read_all(config.paths.runs)
+    assert best_run(rows, config.goal) is None
+    assert frontier(store, rows, config.goal)[0] is None

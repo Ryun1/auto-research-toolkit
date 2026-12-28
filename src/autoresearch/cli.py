@@ -2279,9 +2279,7 @@ def _validate_report(config, args) -> Report:
     skipped_runs = 0
     try:
         rows, skipped_runs = runs_mod.read_with_skipped(config.paths.runs)
-        for record in rows:
-            problems += [f"run {record.id}: {p}"
-                         for p in record.problems(config.goal)]
+        problems += validate_mod.run_problems(config, rows)
     except AutoresearchError as exc:
         problems.append(str(exc))
     warnings = (view_warnings + validate_mod.inbox_warnings(config)
