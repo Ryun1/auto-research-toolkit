@@ -674,12 +674,14 @@ def _known_fields(cls, data: dict, what: str) -> dict:
 #: the next read. Parsed errors are never cached: an unparsable file raises on
 #: every call until it is fixed or removed, and a removed file leaves no ghost
 #: row. Hits are rebuilt through `from_dict`, so callers receive fresh objects
-#: exactly as a re-read would produce.
-_ENTRY_CACHE: dict[str, dict[str, tuple[tuple[int, int, str], dict]]] = {}
+#: exactly as a re-read would produce. The document is held as JSON text, which
+#: loads faster than a dict copies, or as a dict where there is none.
+_ENTRY_CACHE: dict[str, dict[str, tuple[tuple[int, int, str], str | dict]]] = {}
 
 
-def _snapshot(path: pathlib.Path) -> tuple[tuple[int, int, str], bytes]:
-    """One file's signature, and the very bytes its digest was taken from.
+def _snapshot(path: pathlib.Path) -> tuple[tuple[int, int, str], bytes, str]:
+    """One file's signature, the very bytes its digest was taken from, and
+    that digest in full.
 
     The signature is size, mtime and a short digest of the bytes.
 
@@ -698,8 +700,8 @@ def _snapshot(path: pathlib.Path) -> tuple[tuple[int, int, str], bytes]:
     """
     stat = path.stat()
     raw = path.read_bytes()
-    return (stat.st_size, stat.st_mtime_ns,
-            hashlib.sha256(raw).hexdigest()[:16]), raw
+    digest = hashlib.sha256(raw).hexdigest()
+    return (stat.st_size, stat.st_mtime_ns, digest[:16]), raw, digest
 
 
 def _signature(path: pathlib.Path) -> tuple[int, int, str]:
@@ -715,10 +717,32 @@ class Store:
     citation to it had been written. One file per entry does not remove the
     race, but it changes the failure into a git merge conflict on a filename --
     loud, at merge time, and resolvable -- instead of a silent renumber.
+
+    `cache` says how a scan may use the parses other processes left on disk
+    (`parsecache.py`): "rw"; "ro" for `ar ui`, which changes nothing under
+    `state/`; or None for `ar validate`, which believes only the files. A
+    by-id `load` always parses the file.
     """
 
-    def __init__(self, directory):
+    def __init__(self, directory, cache: str | None = "rw"):
         self.dir = pathlib.Path(directory)
+        self.cache = cache
+
+    @property
+    def lock_dir(self) -> pathlib.Path:
+        return self.dir.parent / ".locks"
+
+    @property
+    def cache_dir(self) -> pathlib.Path:
+        return self.dir.parent / ".cache"
+
+    @property
+    def private(self) -> tuple[pathlib.Path, ...]:
+        """What the store keeps beside the entries for itself. No worker output
+        or evidence import may land here, even in a domain whose findings lane
+        covers all of `state/`: a crafted parse would be read as the record,
+        and a planted lock would stall every writer."""
+        return (self.lock_dir, self.cache_dir)
 
     def path(self, entry_id: str) -> pathlib.Path:
         return self.dir / f"{entry_id}.yaml"
@@ -731,13 +755,13 @@ class Store:
         if not path.exists():
             raise SchemaError(f"no entry {entry_id!r} at {path}")
         try:
-            signature, raw = _snapshot(path)
+            snapshot = _snapshot(path)
         except OSError as exc:
             raise SchemaError(f"{path}: {exc}") from exc
-        return self._read(path, signature, raw)
+        return self._read(path, snapshot)
 
-    def _read(self, path: pathlib.Path, signature, raw: bytes,
-              parsed: dict | None = None) -> Entry:
+    def _read(self, path: pathlib.Path, snapshot, parsed: dict | None = None,
+              disk=None) -> Entry:
         """One entry file, named for what is wrong with it if anything is.
 
         `all()` and `load()` share this because the residue check and the
@@ -752,8 +776,35 @@ class Store:
         wrote with no guard at all: eight concurrent amends all reported
         success and two corrections were destroyed with no error and nothing to
         rebase, which is the QSB H71 failure on the one path that needed it
-        most (sig.golf H16). `signature` and `raw` are one `_snapshot`, so what
-        is registered describes the bytes that are parsed here and no others.
+        most (sig.golf H16). `snapshot` is one `_snapshot`, so what is
+        registered describes the bytes the entry came from and no others.
+
+        `disk` is the scan's `ParseCache`, or None. It is asked by the digest
+        of those bytes, and only for the document: what the entry may hold is
+        decided here, every time.
+        """
+        signature, raw, digest = snapshot
+        frozen = disk.get(path.name, digest) if disk is not None else None
+        if frozen is not None:
+            data = json.loads(frozen)
+        else:
+            data = self._parse(path, raw, parsed)
+            if disk is not None:
+                frozen = disk.put(path.name, digest, data)
+        try:
+            entry = Entry.from_dict(data or {})
+        except (SchemaError, TypeError, yaml.YAMLError) as exc:
+            raise SchemaError(f"{path}: {exc}") from exc
+        if frozen is not None and not {"created", "updated"} <= data.keys():
+            # A file that states no time is given this one, once: remembered as
+            # the bare document, it would be a different "now" on every scan.
+            frozen = None
+        _ENTRY_CACHE.setdefault(str(self.dir.resolve()), {})[path.name] = \
+            (signature, entry.to_dict() if frozen is None else frozen)
+        return entry
+
+    def _parse(self, path: pathlib.Path, raw: bytes, parsed: dict | None):
+        """The document in `raw`, or a refusal naming the file.
 
         `parsed` is what `merge.residue_problems` already built from these
         files. A document is taken from it only when its text is the text
@@ -771,13 +822,7 @@ class Store:
             raise SchemaError(str(exc)) from None
         except yaml.YAMLError as exc:
             raise SchemaError(f"{path}: {exc}") from exc
-        try:
-            entry = Entry.from_dict(data or {})
-        except (SchemaError, TypeError, yaml.YAMLError) as exc:
-            raise SchemaError(f"{path}: {exc}") from exc
-        _ENTRY_CACHE.setdefault(str(self.dir.resolve()), {})[path.name] = \
-            (signature, entry.to_dict())
-        return entry
+        return data
 
     def save(self, entry: Entry, force: bool = False) -> pathlib.Path:
         """Write the record, guarded and exclusive.
@@ -801,7 +846,7 @@ class Store:
         from .claims import Lock
         entry.__post_init__()
         self.dir.mkdir(parents=True, exist_ok=True)
-        lock = Lock(self.dir.parent / ".locks" / f"{entry.id}.lock",
+        lock = Lock(self.lock_dir / f"{entry.id}.lock",
                     holder=f"entry write (pid {os.getpid()})",
                     timeout=10.0, stale_after=120.0)
         with lock:
@@ -869,7 +914,7 @@ class Store:
         or a dedupe read before filing must still hold when the entry lands.
         Short-held, like the per-entry write lock."""
         from .claims import Lock
-        return Lock(self.dir.parent / ".locks" / "filing.lock", holder=holder,
+        return Lock(self.lock_dir / "filing.lock", holder=holder,
                     timeout=30.0, stale_after=120.0)
 
     def create(self, entry: Entry, renumber: bool = False) -> pathlib.Path:
@@ -937,22 +982,32 @@ class Store:
         if not self.dir.exists():
             return []
         cache = _ENTRY_CACHE.setdefault(str(self.dir.resolve()), {})
+        disk = None
+        if self.cache is not None:
+            from .parsecache import ParseCache
+            disk = ParseCache(self.cache_dir, writable=self.cache == "rw")
         out, seen = [], set()
-        for path in sorted(self.dir.glob("*.yaml")):
+        paths = sorted(self.dir.glob("*.yaml"))
+        for path in paths:
             # A file another session removes between the listing and the stat
             # or read is not part of the store any more: skip it rather than
             # let one rename kill every store-reading verb (#31, QSB H323).
             try:
-                sig, raw = _snapshot(path)
+                snapshot = _snapshot(path)
             except FileNotFoundError:
                 continue
-            cached = cache.get(path.name)
-            if cached is not None and cached[0] == sig:
+            # What this process remembers may itself have come from disk, so a
+            # store that does not use the one does not use the other.
+            cached = cache.get(path.name) if disk is not None else None
+            if cached is not None and cached[0] == snapshot[0]:
                 seen.add(path.name)
-                out.append(Entry.from_dict(copy.deepcopy(cached[1])))
+                document = cached[1]
+                out.append(Entry.from_dict(
+                    json.loads(document) if isinstance(document, str)
+                    else copy.deepcopy(document)))
                 continue
             try:
-                entry = self._read(path, sig, raw, parsed)
+                entry = self._read(path, snapshot, parsed, disk)
             except SchemaError as exc:
                 if not path.exists():
                     continue
@@ -966,6 +1021,8 @@ class Store:
         # dict that changes size during comprehension iteration raises.
         for name in [n for n in list(cache) if n not in seen]:
             del cache[name]
+        if disk is not None:
+            disk.flush({path.name for path in paths})
         return sorted(out, key=lambda e: (e.prefix, e.number))
 
     def by_track(self, track) -> list[Entry]:

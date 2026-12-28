@@ -25,13 +25,15 @@ from .entries import Store
 from .errors import AutoresearchError
 
 
-def snapshot(config, *, target=None, target_error=None, epoch=None) -> dict:
+def snapshot(config, *, target=None, target_error=None, epoch=None,
+             store=None) -> dict:
     """Everything `ar board` shows, for the current epoch or the one `epoch`
     names. The target is the caller's to resolve (probing runs the domain's
-    command); `target_error` carries why it could not be.
+    command); `target_error` carries why it could not be. `store` is for a
+    caller that may not write even a cache (`ar ui`).
 
     Raises `AutoresearchError` for an `epoch` the ledger does not have."""
-    store = Store(config.paths.entries)
+    store = store or Store(config.paths.entries)
     # The rows first, then the entries that own them. An entry is filed before
     # it is measured, so entries read second hold the owner of every row read
     # first. The other way round, a scaffold entry and its row filed between

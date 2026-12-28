@@ -32,7 +32,7 @@ def _foreign(config, entries) -> set[str]:
 
 
 def graph(config) -> dict:
-    store = Store(config.paths.entries)
+    store = Store(config.paths.entries, cache="ro")
     entries = store.all()
     links = links_mod.links(entries, _foreign(config, entries))
     linked = {link.src for link in links} | {link.dst for link in links}
@@ -63,7 +63,7 @@ def graph(config) -> dict:
 
 def standing(config) -> dict[str, dict]:
     """Every row by id: how the frontier of its own epoch treats it."""
-    store = Store(config.paths.entries)
+    store = Store(config.paths.entries, cache="ro")
     out = {}
     for epoch in epochs_mod.segment(config, runs_mod.read_all(config.paths.runs)):
         kinds = runs_mod.standing(store, epoch.rows, config.goal)
@@ -89,7 +89,7 @@ def standing(config) -> dict[str, dict]:
 
 def entry(config, entry_id: str, rows: dict) -> dict | None:
     """One entry's side panel, or None for an id the store does not have."""
-    store = Store(config.paths.entries)
+    store = Store(config.paths.entries, cache="ro")
     entries = store.all()
     by_id = {e.id: e for e in entries}
     e = by_id.get(entry_id)

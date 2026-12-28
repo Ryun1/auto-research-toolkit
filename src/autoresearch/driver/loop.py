@@ -1027,7 +1027,7 @@ class Coordinator:
         # output must never land on the files that score the next worker.
         protected = (paths.entries, paths.claims, paths.runs,
                      paths.iterations, paths.workspaces, paths.receipts,
-                     paths.holdout,
+                     paths.holdout, *self.store.private,
                      *(paths.root / name for name in evaluator_mod.files(self.config)),
                      *(paths.root / name for name in holdout_files(self.config)))
 

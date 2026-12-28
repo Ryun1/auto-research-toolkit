@@ -646,6 +646,10 @@ way:
   and lane boundary both say so. A committed lock names a holder and a pid that
   mean nothing on the other machine — H32 reintroduced by other means — and the
   workspace markers record absolute paths that are not there.
+- **`state/.cache/` is each machine's own.** It holds the parse of every entry
+  file, keyed by the file's sha256, so the next `ar` verb need not repeat it. It
+  ignores itself in git, `ar validate` does not read it, and deleting it costs
+  one slower read.
 - **Use one session name across both machines.** Claims, releases and the
   run-file name all key off `--session`, and those are equality checks: under
   one name the second machine can release or close what the first left behind,

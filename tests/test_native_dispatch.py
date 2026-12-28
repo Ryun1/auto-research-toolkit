@@ -151,6 +151,25 @@ def _assigned_assignment(coordinator):
     return identity, workspace
 
 
+@pytest.mark.parametrize("private", [".cache/entries-1.sqlite3", ".locks/Q2.lock"])
+def test_a_completion_never_lands_in_the_stores_own_directories(coordinator, private):
+    """A findings lane over all of `state/` let a completion hand back a parse
+    cache the coordinator would then read as the record."""
+    from autoresearch.errors import AutoresearchError
+    from autoresearch.lanes import Lanes
+    config = coordinator.config
+    config.lanes = Lanes("^(data/runs|inbox|state)/")
+    identity, workspace = _assigned_assignment(coordinator)
+    name = f"state/{private}"
+    # Nothing there to collide with: only the protected set can refuse it.
+    (config.paths.root / name).unlink(missing_ok=True)
+    (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+    (workspace / name).write_text("crafted")
+    with pytest.raises(AutoresearchError, match="overlaps coordinator state"):
+        external.complete(config, identity, "coordinator", dict(GOOD_REPORT, memo=name))
+    assert not (config.paths.root / name).exists()
+
+
 def test_a_rejected_completion_leaves_the_assignment_actionable(coordinator, store):
     """A completion whose memo path fails the findings-lane check must refuse
     without persisting the `completing` state. Persisting it first wedged the

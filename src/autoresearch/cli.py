@@ -2281,7 +2281,8 @@ def _validate_report(config, args) -> Report:
         return Report(1, f"\n{len(residue)} problem(s):\n"
                          + "".join(f"  - {p}\n" for p in residue),
                       {"ok": False, "problems": residue, "skipped_runs": 0})
-    store = _store(config)
+    # An integrity check reads the files, not another process's parse of them.
+    store = Store(config.paths.entries, cache=None)
     entries, read_problems = store.read_all(parsed)
     problems += read_problems
     problems += [f"duplicate entry id: {d}" for d in store.duplicates(entries)]

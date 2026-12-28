@@ -281,6 +281,7 @@ def complete(config, identity, session, report):
                 "restore the files or cancel")
         protected = (paths.entries, paths.claims, paths.runs, paths.iterations, paths.workspaces,
                      attempts.directory(config), paths.receipts, paths.holdout,
+                     *Store(paths.entries).private,
                      *(paths.root / name for name in evaluator.files(config)),
                      *(paths.root / name for name in holdout.files(config)))
         with attempts.claims(config, session)._lock():

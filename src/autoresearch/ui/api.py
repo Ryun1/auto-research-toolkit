@@ -74,7 +74,8 @@ class Api:
             target, error = _probe_target(self.config, writable=False), None
         except AutoresearchError as exc:
             target, error = None, str(exc)
-        return board_mod.snapshot(self.config, target=target, target_error=error)
+        return board_mod.snapshot(self.config, target=target, target_error=error,
+                                  store=Store(self.config.paths.entries, cache="ro"))
 
     def _summary(self) -> dict:
         """The header: goal, best and distance to target."""
@@ -85,7 +86,7 @@ class Api:
 
     def _entries(self) -> list[dict]:
         from ..cli import _entry_row
-        return [_entry_row(e) for e in Store(self.config.paths.entries).all()]
+        return [_entry_row(e) for e in Store(self.config.paths.entries, cache="ro").all()]
 
     def _graph(self) -> dict:
         from . import graph
