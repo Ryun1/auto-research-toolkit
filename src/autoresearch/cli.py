@@ -1721,6 +1721,26 @@ def cmd_close(args):
     return 0
 
 
+def _measure_failure(proc) -> str:
+    """Why a measurement exited non-zero.
+
+    A domain script often reports the reason as an `invalid` row on stdout, so
+    showing stderr alone said nothing and cost a rerun to find out (starks H14).
+    """
+    out = proc.stdout.strip()
+    try:
+        row = json.loads(out.splitlines()[-1])
+    except (ValueError, IndexError):
+        row = None
+    reason = ""
+    if isinstance(row, dict):
+        status = row.get("status")
+        notes = str(row.get("notes") or "")[:500]
+        reason = ": ".join(filter(None, (status and f"status {status}", notes)))
+    said = (reason or out[-500:], proc.stderr.strip()[:500])
+    return "\n".join(filter(None, said)) or "no output on stdout or stderr"
+
+
 def cmd_measure(args):
     """Run the domain's measurement command and record the result.
 
@@ -1757,10 +1777,11 @@ def cmd_measure(args):
     _refuse_evaluator_drift(config, candidate, args.entry, "before")
     evaluator_sha = evaluator_mod.identity(config)
     command = evaluator_mod.command(config) + list(args.rest)
-    env_note = f"entry={args.entry} " if args.entry else ""
+    env_note = f" entry={args.entry}" if args.entry else ""
     clock = time.monotonic()
+    # A stray byte in a build log must not cost the row, or the reason it failed.
     proc = subprocess.run(command, cwd=candidate or config.paths.root,
-                          capture_output=True, text=True,
+                          capture_output=True, encoding="utf-8", errors="replace",
                           env={**_env(), "AR_SESSION": args.session,
                                **({"AR_ENTRY": args.entry} if args.entry else {}),
                                **({"AR_CANDIDATE": str(candidate)}
@@ -1768,7 +1789,7 @@ def cmd_measure(args):
     wall_seconds = time.monotonic() - clock
     if proc.returncode != 0:
         raise AutoresearchError(
-            f"measure failed ({proc.returncode}) {env_note}: {proc.stderr.strip()[:500]}")
+            f"measure failed ({proc.returncode}){env_note}: {_measure_failure(proc)}")
     try:
         payload = json.loads(proc.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError) as exc:
