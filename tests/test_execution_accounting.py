@@ -1,5 +1,7 @@
 """Execution receipts and finite campaign limits survive evidence and restarts."""
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,6 +75,82 @@ def test_exec_does_not_link_other_entry_or_session_evidence(sandbox, store):
     assert result["run_ids"] == []
     assert budget.claim_runs(sandbox, entry) == 1
     assert budget.total_runs(sandbox) == 3
+
+
+class FakeRun:
+    """`execute`'s clock and child process, so polls and claim reads can be
+    counted without depending on how fast this machine is."""
+
+    def __init__(self, monkeypatch, exits_at):
+        self.now, self.exits_at, self.reads, self.returncode = 100.0, exits_at, [], None
+        monkeypatch.setattr(attempts, "time", SimpleNamespace(
+            monotonic=lambda: self.now, sleep=self.sleep))
+        monkeypatch.setattr(attempts, "subprocess", SimpleNamespace(
+            Popen=lambda *a, **k: self, TimeoutExpired=subprocess.TimeoutExpired))
+        monkeypatch.setattr(attempts.os, "killpg", lambda pid, sig: None)
+        real = attempts.live_claim
+
+        def live_claim(*args, **kwargs):
+            self.reads.append(self.now - 100.0)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(attempts, "live_claim", live_claim)
+        self.pid = os.getpid()
+
+    def sleep(self, seconds):
+        assert seconds <= 0.1      # an exit is noticed within a tenth
+        self.now += seconds
+
+    def poll(self):
+        if self.now - 100.0 >= self.exits_at:
+            self.returncode = 0
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.returncode = -15
+
+
+def test_exec_reads_the_claim_at_most_once_a_second_while_polling(
+        sandbox, store, monkeypatch):
+    claim(sandbox, store)
+    run = FakeRun(monkeypatch, exits_at=3.55)
+    result = attempts.execute(sandbox, "Q1", "owner", 30, ["true"])
+    assert result["status"] == "completed"
+    # reservation, launch, one a second while running, once after the exit
+    assert len(run.reads) == 2 + 3 + 1
+    in_loop = run.reads[2:-1]
+    assert all(b - a >= 1 for a, b in zip([0.0, *in_loop], in_loop, strict=False))
+
+
+def test_exec_reads_the_claim_at_the_deadline_before_timing_out(
+        sandbox, store, monkeypatch):
+    """A claim whose wall-clock ceiling is the binding limit refuses at the
+    deadline; it must not be reported as a mere timeout."""
+    claim(sandbox, store)
+    run = FakeRun(monkeypatch, exits_at=float("inf"))
+    result = attempts.execute(sandbox, "Q1", "owner", 0.45, ["true"])
+    assert result["status"] == "timed-out"
+    assert run.reads[-1] == pytest.approx(0.45)
+
+
+@pytest.mark.parametrize("linger", [30, 0], ids=["mid-run", "just before exit"])
+def test_exec_refuses_a_claim_lost_during_the_run(sandbox, store, linger):
+    claim(sandbox, store)
+    command = (
+        f"import sys, time; sys.path.insert(0, {SOURCE!r}); "
+        "from autoresearch.entries import Store; "
+        f"store = Store({str(sandbox.paths.entries)!r}); "
+        "entry = store.load('Q1'); entry.claim = None; store.save(entry); "
+        f"time.sleep({linger})"
+    )
+    with pytest.raises(AutoresearchError, match="claim identity changed"):
+        attempts.execute(sandbox, "Q1", "owner", 60, [sys.executable, "-c", command])
+    [row] = attempts.records(sandbox)
+    assert row["status"] == "failed"
+    if linger:
+        assert row["returncode"] is None or row["returncode"] < 0
+        with pytest.raises(ProcessLookupError):
+            os.kill(row["pid"], 0)
 
 
 @pytest.mark.parametrize("money", [None, 5.0, 6.0], ids=["unknown", "exhausted", "overrun"])
