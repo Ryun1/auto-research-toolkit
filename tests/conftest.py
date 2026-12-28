@@ -28,10 +28,11 @@ def toy():
 @pytest.fixture
 def sandbox(tmp_path):
     """A private copy of the toy domain: tests that mutate state use this, so a
-    test run never disturbs the committed fixture."""
+    test run never disturbs the committed fixture. `.ar/` stays behind: a test
+    that runs `ar board` on the shipped domain leaves its stored target there."""
     from autoresearch.config import DomainConfig
     dest = tmp_path / "toy"
-    shutil.copytree(TOY, dest, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(TOY, dest, ignore=shutil.ignore_patterns("__pycache__", ".ar"))
     # docs/skills is wiped like every other record directory: a skill written
     # by one test and read by the next is a corpus leaking across tests, which
     # is the failure the sandbox exists to prevent.
@@ -221,7 +222,7 @@ def member_domain(dest, prefixes=("Q", "H"), name=None, extra="",
     `[hardware.*]`, `remote` every `[[remote]]`). `drop_tracks` removes
     `[[tracks]]` blocks, with their `[tracks.*]` sub-tables, by prefix as
     renamed -- so it cannot name a track by its toy prefix."""
-    shutil.copytree(TOY, dest, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(TOY, dest, ignore=shutil.ignore_patterns("__pycache__", ".ar"))
     toml = dest / "domain.toml"
     text = toml.read_text()
     text = text.replace('prefix = "Q"', f'prefix = "{prefixes[0]}"')

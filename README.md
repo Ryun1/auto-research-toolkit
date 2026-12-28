@@ -509,11 +509,16 @@ rather than recursing.
 It splits on the harness's two enforcement classes:
 
 - **Enforced.** The published record *is* the moving target. `bin/probe-target`
-  can be one line — `exec ar challenge target` — and `Target.resolve`'s own
-  TTL governs the cadence. `stop_when` keeps its meaning: "met" is met against
-  the *current* record, not the number someone hand-copied last week. There is
-  deliberately no second refresh path: the loop itself never fetches, and
-  `orient` reads the cache only.
+  can be one line — `exec ar challenge target` — and goal.yaml's
+  `refresh_seconds` governs the cadence across processes: the loop, `ar board`,
+  `ar budget`, `ar holdout check` and `ar ui` share the last reading in
+  `.ar/target.json` (`ar ui` reads it and never writes it). Editing the probe
+  script, its command or `[challenge]` makes that reading stale at once; a
+  change in a file the probe itself reads shows after `refresh_seconds`, or
+  after deleting `.ar/target.json`. `stop_when` keeps its meaning: "met" is met
+  against the *current* record, not the number someone hand-copied last week.
+  There is deliberately no second refresh path: the loop itself never fetches,
+  and `orient` reads the cache only.
 - **Advisory.** The record, the top-of-board saturation, and the source's own
   truth label ride into the generator, judge and scout briefs as a
   role-gated `challenge` block — never into the record. External verdicts

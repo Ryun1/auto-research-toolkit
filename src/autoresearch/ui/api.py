@@ -71,7 +71,7 @@ class Api:
     def _board(self) -> dict:
         from ..cli import _probe_target
         try:
-            target, error = _probe_target(self.config), None
+            target, error = _probe_target(self.config, writable=False), None
         except AutoresearchError as exc:
             target, error = None, str(exc)
         return board_mod.snapshot(self.config, target=target, target_error=error)

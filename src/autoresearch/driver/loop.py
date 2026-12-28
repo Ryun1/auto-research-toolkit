@@ -62,6 +62,7 @@ from ..claims import Claims
 from ..entries import Applicability, Entry, Event, Result, Store
 from ..errors import AutoresearchError, BudgetExceeded
 from ..holdout import files as holdout_files
+from ..target_store import TargetStore
 from ..workspaces import Pool
 from .brain import Role, cost_value
 
@@ -275,9 +276,15 @@ class Coordinator:
 
         A failed probe is recorded, never silent: a target that reads as None
         is indistinguishable from a domain that configured none (H98), and the
-        goal-met exit is dead either way."""
+        goal-met exit is dead either way.
+
+        Read through the stored reading `ar board` uses, so the loop and the
+        board cannot stop on one number and show another. A coordinator given
+        no probe (`ar skill distil`, `ar research`) records no target, whether
+        or not a reading happens to be on disk."""
+        store = None if self.probe_target is None else TargetStore(self.config)
         try:
-            return self.config.goal.target.resolve(self.probe_target)
+            return self.config.goal.target.resolve(self.probe_target, store=store)
         except Exception as exc:      # the probe is domain input; attributed
             if detail is not None:
                 detail.append(f"target probe failed: {exc}")

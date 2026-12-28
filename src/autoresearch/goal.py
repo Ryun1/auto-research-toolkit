@@ -23,6 +23,7 @@ Three properties are deliberate:
 from __future__ import annotations
 
 import dataclasses
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -51,19 +52,28 @@ class Metric:
                 f"expected one of {DIRECTIONS}")
 
 
+@dataclass(frozen=True)
+class Reading:
+    """One probed value: what it was read from, and when the probe began."""
+    key: str
+    value: float
+    at: float
+
+
 @dataclass
 class Target:
     """What the objective is measured against.
 
     Either a fixed `value`, or a `source` command that prints one number -- a
-    moving target probed at most every `refresh_seconds`.
+    moving target probed at most every `refresh_seconds`: per process through
+    the reading held here, and across processes when `resolve` is handed the
+    domain's `target_store.TargetStore`.
     """
     value: float | None = None
     source: str | None = None
     moving: bool = False
     refresh_seconds: float = 3600.0
-    _cached: float | None = dataclasses.field(default=None, repr=False)
-    _cached_at: float = dataclasses.field(default=0.0, repr=False)
+    _held: Reading | None = dataclasses.field(default=None, repr=False)
 
     def __post_init__(self):
         if (self.value is None) == (self.source is None):
@@ -71,25 +81,38 @@ class Target:
                 "a target needs exactly one of `value` or `source`; "
                 f"got value={self.value!r} source={self.source!r}")
 
-    def resolve(self, probe=None, now=None) -> float:
+    def resolve(self, probe=None, now=None, store=None) -> float:
         """Current target value. `probe` is a callable taking the source command
         and returning a float -- injected so this stays testable and so the core
-        never decides how a domain runs a command."""
+        never decides how a domain runs a command. `store` shares the reading
+        with other processes; without one only this object's own is used.
+
+        A reading counts while its key still matches and it is younger than
+        `refresh_seconds`. One dated in the future has no known age, so it is
+        stale. Past that the probe runs, and its failure is the caller's to
+        see: an old value is never served in its place."""
         if self.value is not None:
             return float(self.value)
         now = time.time() if now is None else now
-        fresh = (self._cached is not None
-                 and now - self._cached_at < self.refresh_seconds)
+        key = self.source if store is None else store.key(self.source)
+        fresh = [r for r in (self._held, store.load() if store else None)
+                 if r is not None and r.key == key
+                 and 0 <= now - r.at < self.refresh_seconds]
         if fresh:
-            return self._cached
+            # The newer of the two, so a long-running loop or `ar ui` follows
+            # a probe the board made after its own.
+            return max(fresh, key=lambda r: r.at).value
         if probe is None:
-            if self._cached is not None:
-                return self._cached
             raise GoalError(
                 f"target source {self.source!r} needs a probe and none was given")
-        self._cached = float(probe(self.source))
-        self._cached_at = now
-        return self._cached
+        value = float(probe(self.source))
+        if math.isfinite(value):
+            # Key and time are from before the probe ran: a script edited or a
+            # frontier moved meanwhile makes the reading stale, never fresher.
+            self._held = Reading(key, value, now)
+            if store is not None:
+                store.save(self._held)
+        return value
 
 
 @dataclass
