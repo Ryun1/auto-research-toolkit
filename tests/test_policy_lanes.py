@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from autoresearch.errors import ConfigError, PolicyError
@@ -73,6 +75,82 @@ def test_human_only_refuses_the_command_and_its_variants(command):
 
 def test_human_only_allows_unrelated_commands():
     Policy.from_dict(SPEC).check_command("thing status")
+
+
+def _refuses(pattern, command):
+    policy = Policy.from_dict({"human_only": [{"pattern": pattern, "reason": "r"}]})
+    try:
+        policy.check_command(command)
+    except PolicyError:
+        return True
+    return False
+
+
+@pytest.mark.parametrize("command", [
+    "bin/submit", "./bin/submit", "/abs/bin/submit", "python bin/submit --yes",
+    "bin/SUBMIT", "BIN/submit --yes", "bin//submit", "bin/./submit",
+    "bin/x/../submit", ".//bin/submit", "./x/..//Bin/./Submit --yes",
+    "/abs//bin/x/../submit", "env OUT=x bin//submit", "run --with=bin//submit",
+    "'bin//submit'", ["bin//submit", "--yes"],
+])
+def test_human_only_refuses_every_spelling_of_a_path(command):
+    """`bin/SUBMIT` runs `bin/submit` on a macOS disk, and `bin//submit` does
+    everywhere; the rule was matched by the exact text of the command."""
+    assert _refuses("bin/submit", command)
+
+
+@pytest.mark.parametrize("pattern, command", [
+    ("bin/sub*", "bin//SUBMIT"),                         # glob
+    ("*/submit", "a/x/../SUBMIT"),
+    ("./bin/submit", "bin/submit --yes"),                # literal, as written
+    ("bin//submit", "bin/submit"),
+    ("BIN/Submit", "bin/submit"),
+    (r"^bin/submit\s+--now$", "./bin//SUBMIT --now"),    # regex
+    (r"^\./bin/submit\b", ".//bin/Submit"),
+    (r"bin/(submit|publish)", "bin/./publish"),
+    ("gh issue create", "GH issue create"),              # no path at all
+    ('--title "x"$', 'gh --TITLE "x"'),                  # only the raw text has quotes
+])
+def test_each_reading_of_a_rule_holds_for_every_spelling(pattern, command):
+    assert _refuses(pattern, command)
+
+
+def test_ignoring_case_drops_no_refusal():
+    """`[^a]bin` refuses `Abin` when case counts and not when it is ignored."""
+    assert _refuses("[^a]bin", "Abin")
+
+
+@pytest.mark.parametrize("command", [
+    # what the scaffold and README show
+    "bin/measure", "bin/score", "bin/probe-target", "python -u bin/probe.py",
+    "uv run bin/probe.py", "bin/ar board", "bin/ar measure --candidate ../toy-session-x",
+    "ar close H1 fixed --memo inbox/m.md --summary 'fixed in a//b'",
+    "ar --domain ./domains/a validate", "ar init . --name widgets",
+    'pip install "autoresearch @ git+https://github.com/Ryun1/auto-research-toolkit@main"',
+    # a URL is not a path on this disk, alone or as a value
+    "curl https://host/x/../../bin/submit-form", "fetch --url=https://host/a//b/../../submit",
+    "bin/submitter", "bin/submit-dry-run/../measure", "bash bootstrap.sh",
+])
+@pytest.mark.parametrize("pattern", [
+    "bin/submit --final", r"^bin/submit(\s|$)", "./b*/submit", "/bin/submit",
+    "submit", "gh issue create"])
+def test_a_rule_does_not_refuse_ordinary_commands(pattern, command):
+    """Whatever today's reading of the exact text allows, no respelling of an
+    ordinary command makes refused."""
+    if not re.search(pattern, command):
+        assert not _refuses(pattern, command)
+
+
+def test_a_url_keeps_its_spelling():
+    """Collapsed, `https://h/a/../submit` would read as `https:/h/submit`."""
+    assert not _refuses(r"https:/h", "curl https://h/a/../submit")
+    assert not _refuses(r"^curl --url=x$", "curl --url=https://h/../../x")
+
+
+def test_the_dot_of_a_glob_is_not_dropped():
+    """`./b*` is a program in this directory, never `bash`."""
+    assert not _refuses("./b*", "bash x")
+    assert _refuses("./b*", "./b.sh")
 
 
 def test_forbidden_path_refused():
