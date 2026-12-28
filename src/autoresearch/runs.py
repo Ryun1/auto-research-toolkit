@@ -32,6 +32,7 @@ import pathlib
 import re
 import shutil
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 
@@ -671,6 +672,41 @@ def _digest(path, size=None):
     return digest.digest()
 
 
+#: Characters HFS+ leaves out when it compares names: `ent\u200cries` opens
+#: `entries` there.
+_IGNORED_IN_NAMES = dict.fromkeys(
+    [*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF])
+
+
+def _spelling(path: pathlib.Path) -> tuple[str, ...]:
+    """`path`'s components, equal for any two spellings a disk may open as one.
+
+    macOS disks ignore case and Unicode composition, so `state/ENTRIES` is
+    `state/entries` there. The disk is not asked: a protected directory may not
+    exist yet, which is when a planted cache is dangerous, and a domain moves
+    between Linux and macOS. The accepted cost is that Linux also refuses an
+    output that differs from a protected path only by spelling. A trailing dot
+    or space names another file on these disks, so it is kept.
+    """
+    def fold(part):
+        part = unicodedata.normalize("NFD", part.translate(_IGNORED_IN_NAMES))
+        return unicodedata.normalize("NFD", part.casefold())
+    return tuple(fold(part) for part in path.parts)
+
+
+def _overlaps(target: pathlib.Path, owned: pathlib.Path) -> bool:
+    """Either path is the other or inside it, by whole components. Compared as
+    written and resolved: `BIN/measure` overlaps a `bin/measure` that is a
+    symlink out of the domain, also on a disk where only the exact name
+    resolves through the link."""
+    for a, b in ((target, owned), (target.resolve(), owned.resolve())):
+        a, b = _spelling(a), _spelling(b)
+        shorter = min(len(a), len(b))
+        if a[:shorter] == b[:shorter]:
+            return True
+    return False
+
+
 def validate_output_path(root, name, lanes, protected=()) -> pathlib.Path:
     """Resolve a findings destination without crossing owned-state boundaries.
 
@@ -683,9 +719,7 @@ def validate_output_path(root, name, lanes, protected=()) -> pathlib.Path:
             or lanes.classify(relative.as_posix()) != "findings"):
         raise SchemaError(f"unsafe or non-findings output {name!r}")
     target = root / relative
-    if any(target.resolve().is_relative_to(pathlib.Path(path).resolve())
-           or pathlib.Path(path).resolve().is_relative_to(target.resolve())
-           for path in protected):
+    if any(_overlaps(target, pathlib.Path(path)) for path in protected):
         raise SchemaError(f"output overlaps coordinator state: {name!r}")
     if not target.resolve().is_relative_to(root.resolve()):
         raise SchemaError(f"output escapes owned root: {target}")

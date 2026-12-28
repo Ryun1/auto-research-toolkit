@@ -217,11 +217,12 @@ def test_evidence_import_protects_the_evaluator_receipts_and_holdout(sandbox):
         assert str(path) in protected
 
 
-@pytest.mark.parametrize("private", [".cache", ".locks"])
+@pytest.mark.parametrize("private", [".cache", ".locks", ".CACHE", "ENTRIES"])
 def test_evidence_import_never_lands_in_the_stores_own_directories(
         sandbox, tmp_path, private, capsys):
     """A findings lane over all of `state/` let an import put a crafted parse
-    or a lock where the store reads its own."""
+    or a lock where the store reads its own; on a disk that ignores case, so
+    did `.CACHE`."""
     from autoresearch import cli
     _, archive, _ = prepared(tmp_path)
     toml = sandbox.paths.root / "domain.toml"

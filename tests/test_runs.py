@@ -1,12 +1,22 @@
 import json
 import os
 import pathlib
+import unicodedata
 
 import pytest
 
 from autoresearch.errors import SchemaError
 from autoresearch.goal import Goal
-from autoresearch.runs import OK, RunRecord, append, best_run, frontier, read_all
+from autoresearch.lanes import Lanes
+from autoresearch.runs import (
+    OK,
+    RunRecord,
+    append,
+    best_run,
+    frontier,
+    read_all,
+    validate_output_path,
+)
 
 GOAL = Goal.from_dict({"goal": {
     "id": "g", "objective": "ops * peak",
@@ -372,3 +382,51 @@ def test_measure_refuses_a_closed_entry(sandbox, store, capsys):
     assert cli.main(["--domain", str(sandbox.paths.root), "measure",
                      "--entry", "Q1"]) == 2
     assert "Q1 is closed" in capsys.readouterr().err
+
+
+ANYWHERE = Lanes(".*")
+
+
+@pytest.mark.parametrize("name", [
+    "state/ENTRIES/Q1.yaml",                         # inside a protected directory
+    "State/entries",                                 # the directory itself
+    "STATE",                                         # a directory around it
+    "state//ENTRIES/./Q1.yaml",
+    "state/entrie\u017f/Q1.yaml",                    # long s folds to s
+    "state/ent\u200cries/Q1.yaml",                   # HFS+ skips a zero-width character
+    unicodedata.normalize("NFD", "state/caf\u00e9/x"),
+    unicodedata.normalize("NFD", "state/CAF\u00c9/x"),
+])
+def test_a_protected_path_is_protected_under_every_spelling(tmp_path, name):
+    """macOS disks open `state/ENTRIES` as `state/entries`, so an output spelled
+    that way passed the check and landed in the record. Nothing exists here:
+    the refusal is the rule's, whatever this disk folds."""
+    protected = [tmp_path / "state/entries", tmp_path / "state/caf\u00e9"]
+    with pytest.raises(SchemaError, match="overlaps coordinator state"):
+        validate_output_path(tmp_path, name, ANYWHERE, protected)
+
+
+@pytest.mark.parametrize("name", [
+    "state/entries2/x", "state/entry", "state/ENTRIES2", "state/entries./x",
+    "state/entries /x", "entries/x", "state/x/entries"])
+def test_a_name_that_only_resembles_a_protected_one_is_allowed(tmp_path, name):
+    assert validate_output_path(
+        tmp_path, name, ANYWHERE, [tmp_path / "state/entries"]) == tmp_path / name
+
+
+def test_a_symlinked_root_or_evaluator_does_not_hide_a_protected_path(tmp_path):
+    """The two sides may reach the root by different names (`/tmp` is
+    `/private/tmp`), and a protected file may itself be a link out of the
+    domain, which only its exact name resolves through on Linux."""
+    real, shared = tmp_path / "real", tmp_path / "shared"
+    (real / "bin").mkdir(parents=True)
+    shared.write_text("score")
+    (real / "bin/measure").symlink_to(shared)
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    for root, owner in ((link, real), (real, link)):
+        with pytest.raises(SchemaError, match="overlaps coordinator state"):
+            validate_output_path(root, "state/ENTRIES/x", ANYWHERE,
+                                 [owner / "state/entries"])
+    with pytest.raises(SchemaError, match="overlaps coordinator state"):
+        validate_output_path(real, "BIN/measure", ANYWHERE, [real / "bin/measure"])
