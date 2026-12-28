@@ -70,27 +70,38 @@ def benchmark_revision(config) -> str:
     back to the last value it gave, said on stderr, so a flaky probe does not
     take `ar board` and the loop down with it; with no last value it is still
     an error -- an epoch is never guessed."""
-    if "benchmark_revision" not in config.commands:
-        return ""
     import json
     import sys
-    import time
-    key = str(config.paths.root)
-    hit = _REVISIONS.get(key)
-    if hit and time.monotonic() - hit[1] < REVISION_TTL_SECONDS:
-        return hit[0]
-    last = config.paths.root / ".ar" / "benchmark-revision.json"
     try:
-        value = _run(config, "benchmark_revision", config.paths.root)
+        return _read_revision(config)
     except AutoresearchError as exc:
         try:
-            value = json.loads(last.read_text())["value"]
+            value = json.loads(_last_revision(config).read_text())["value"]
         except (OSError, ValueError, KeyError, TypeError):
             raise exc from None
         print(f"ar: {exc}; using the last known benchmark revision {value!r}",
               file=sys.stderr)
         return value
+
+
+def _last_revision(config):
+    return config.paths.root / ".ar" / "benchmark-revision.json"
+
+
+def _read_revision(config) -> str:
+    """The revision the command gives now, or gave within the last minute; it
+    raises when the command fails, with no fallback."""
+    if "benchmark_revision" not in config.commands:
+        return ""
+    import json
+    import time
+    key = str(config.paths.root)
+    hit = _REVISIONS.get(key)
+    if hit and time.monotonic() - hit[1] < REVISION_TTL_SECONDS:
+        return hit[0]
+    value = _run(config, "benchmark_revision", config.paths.root)
     _REVISIONS[key] = (value, time.monotonic())
+    last = _last_revision(config)
     try:
         last.parent.mkdir(parents=True, exist_ok=True)
         last.write_text(json.dumps({"value": value}) + "\n")
@@ -124,6 +135,18 @@ def source_revision(config, tree) -> tuple[str, bool | None]:
 def current_key(config) -> tuple[str, str]:
     from . import evaluator
     return evaluator.identity(config), benchmark_revision(config)
+
+
+def known_key(config) -> tuple[str, str] | None:
+    """`current_key` for a caller that can do without it: None when the epoch
+    cannot be read now. Silent, and it takes no fallback, because the reader
+    that needs the epoch asks `current_key` next and says what went wrong; a
+    failure here must not add a line to that, or stop a verb before it."""
+    from . import evaluator
+    try:
+        return evaluator.identity(config), _read_revision(config)
+    except Exception:                # the command is domain input
+        return None
 
 
 def key_of(record) -> tuple[str, str] | None:

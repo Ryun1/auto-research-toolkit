@@ -54,6 +54,7 @@ from .config import DomainConfig, discover
 from .entries import EVIDENCE_CLASSES, Entry, Event, Result, Store
 from .errors import AutoresearchError, ConfigError, SchemaError
 from .states import CLOSURE_KINDS, REOPEN_REASONS
+from .target_store import TargetStore
 
 
 def _load(args) -> DomainConfig:
@@ -79,9 +80,12 @@ def _make_probe(config, env=None):
     return probe
 
 
-def _probe_target(config):
-    """Resolve the goal's target, running the domain's probe if it needs one."""
-    return config.goal.target.resolve(_make_probe(config))
+def _probe_target(config, writable=True):
+    """The goal's target: the stored reading while it is inside
+    `refresh_seconds`, else the domain's probe, run. `writable=False` probes
+    without storing, for `ar ui`."""
+    return config.goal.target.resolve(
+        _make_probe(config), store=TargetStore(config, writable))
 
 
 def _render_views(config) -> None:
@@ -370,6 +374,10 @@ def cmd_challenge_pull(args):
     snapshot, action = challenge_mod.pull(
         *_challenge_params(config), config.paths.root,
         force=args.force)
+    if action == "fetched":
+        # Otherwise the board shows the old record for up to refresh_seconds
+        # after a pull that printed the new one.
+        TargetStore(config).drop()
     print(f"{snapshot.source}/{snapshot.challenge}"
           + (f"/{snapshot.benchmark}" if snapshot.benchmark else "")
           + f": {action}")
@@ -477,7 +485,9 @@ _TARGET_FALLBACK_ENV = "AR_CHALLENGE_TARGET_FALLBACK"
 def _goal_target_without_challenge(config) -> float:
     """With no [challenge] table, the goal's own target -- the number
     `ar board` and the loop already read. Refusing here while the board
-    answered was a trap three curator passes fell into (#26)."""
+    answered was a trap three curator passes fell into (#26). Always probed
+    live, never from `.ar/target.json`: a domain's probe may call this verb,
+    and a reading of a reading would be older than its date says."""
     if os.environ.get(_TARGET_FALLBACK_ENV):
         raise AutoresearchError(
             "no [challenge] table, and goal.yaml's target source wraps "

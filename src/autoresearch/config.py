@@ -155,8 +155,10 @@ class Challenge:
     refresher is the moving-target probe (`ar challenge target`, which the
     domain's `bin/probe-target` wraps), because `Target.resolve` already TTLs
     its probe and a second refresh path would disagree with the first about
-    what "fresh" means -- two clocks on one target is the stale-read defect
-    in miniature.
+    what "fresh" means. There are still two windows in a row: the probe may
+    read a snapshot up to this table's `refresh_seconds` old, and its answer
+    then stands for the goal target's own `refresh_seconds`, so the record on
+    the board can be as old as the two added together.
     """
     source: str = ""
     #: overrides the adapter's default page
