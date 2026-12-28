@@ -422,7 +422,10 @@ one session's sources silently lose another's. Removal is its own verb:
 that is not there is refused rather than ignored. A branch's `--kind` is set
 at filing (`ar entry new`) and has no amend path. Every amendment records the
 value it replaced, so a concurrent correction is visible in history instead of
-only in a session's notes. The filing-time fields are writers too:
+only in a session's notes. To add to a hypothesis rather than correct it,
+`--append-note TEXT` puts a paragraph stamped with the date and the session
+under the existing text, and never replaces it. The filing-time fields are
+writers too:
 `--prediction`, `--bar` and `--why-filed` correct what an entry promised
 *before* it ran, and each demands `--why`, because a pre-registration that
 changes with no stated reason is indistinguishable from one that was right all

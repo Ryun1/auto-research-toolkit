@@ -18,6 +18,8 @@ Three defects, one entry surface:
 The fix is deliberately small: writers where there were none, validation
 before the record exists, and one status that means "retired, not refuted".
 """
+import datetime as dt
+
 import pytest
 
 from autoresearch import cli
@@ -291,3 +293,91 @@ def test_superseded_by_an_outside_record(sandbox, store, capsys):
     retired = store.load("Q2")
     assert retired.status == "superseded"
     assert "hosted:mk_916c7bcc" in retired.history[-1].detail
+
+
+# -- a dated note is appended, never a replacement (starks H16) -------------
+
+
+def _append(sandbox, note, *extra, entry="Q1"):
+    return cli.main([*root_of(sandbox), "entry", "amend", entry,
+                     "--append-note", note, *extra])
+
+
+def _stamped(note):
+    return f"[{dt.datetime.now(dt.UTC).date().isoformat()} s] {note}"
+
+
+def test_append_note_keeps_the_old_text_and_stamps_the_note(sandbox, store,
+                                                            capsys):
+    """starks H16: `--hypothesis` replaces, so a curator appending a premise
+    note had to pass the whole old text back, and one overwrote two entries."""
+    old = "premise:\n\n  - indented, with  two spaces and a µ"
+    make_entry(store, "Q1", hypothesis=old + " \n\n")
+    assert _append(sandbox, "  the bound moved\n") == 0
+    assert store.load("Q1").hypothesis == f"{old}\n\n{_stamped('the bound moved')}"
+    assert "hypothesis" in capsys.readouterr().out
+
+
+def test_two_appended_notes_stack_in_order(sandbox, store):
+    make_entry(store, "Q1", hypothesis="old")
+    assert _append(sandbox, "first") == 0
+    assert _append(sandbox, "second") == 0
+    assert store.load("Q1").hypothesis == (
+        f"old\n\n{_stamped('first')}\n\n{_stamped('second')}")
+
+
+def test_append_note_to_an_empty_hypothesis_adds_no_blank_line(sandbox, store):
+    make_entry(store, "Q1", hypothesis="")
+    assert _append(sandbox, "first") == 0
+    assert store.load("Q1").hypothesis == _stamped("first")
+
+
+def test_the_append_event_holds_the_note_and_not_the_old_text(sandbox, store):
+    make_entry(store, "Q1", hypothesis="a very long old premise")
+    assert _append(sandbox, "new fact") == 0
+    event = store.load("Q1").history[-1]
+    assert event.kind == "amend"
+    assert event.detail == f"set hypothesis += {_stamped('new fact')!r}"
+
+
+def test_the_append_event_records_why_beside_other_field_amends(sandbox, store):
+    make_entry(store, "Q1", hypothesis="old")
+    assert _append(sandbox, "new fact", "--title", "renamed",
+                   "--why", "the premise changed") == 0
+    saved = store.load("Q1")
+    assert saved.title == "renamed"
+    detail = saved.history[-1].detail
+    assert "title='renamed'" in detail
+    assert f"hypothesis += {_stamped('new fact')!r}" in detail
+    assert detail.endswith(": the premise changed")
+
+
+@pytest.mark.parametrize("note, extra, message", [
+    ("", [], "needs text"),
+    (" \n\t", [], "needs text"),
+    ("n", ["--hypothesis", "replacement"], "--hypothesis replaces"),
+    ("n", ["--hypothesis", ""], "--hypothesis replaces"),
+    ("n", ["--summary", "s", "--why", "w"], "pass them alone"),
+    ("n", ["--reopen-condition", "r", "--why", "w"], "pass them alone"),
+    ("n", ["--evidence-class", "census", "--why", "w"], "pass it alone"),
+])
+def test_a_refused_append_leaves_the_file_unchanged(sandbox, store, capsys,
+                                                    note, extra, message):
+    q1 = make_entry(store, "Q1", hypothesis="old")
+    close(sandbox, store, q1, verdict="refuted", closure_kind="mechanism")
+    path = sandbox.paths.entries / "Q1.yaml"
+    before = path.read_bytes()
+    assert _append(sandbox, note, *extra) == 2
+    assert message in capsys.readouterr().err
+    assert path.read_bytes() == before
+
+
+def test_append_note_on_a_closed_entry_leaves_the_closure_alone(sandbox, store):
+    q1 = make_entry(store, "Q1", hypothesis="old")
+    close(sandbox, store, q1, verdict="refuted", closure_kind="mechanism")
+    was = store.load("Q1")
+    assert _append(sandbox, "seen again since") == 0
+    saved = store.load("Q1")
+    assert saved.hypothesis == f"old\n\n{_stamped('seen again since')}"
+    assert saved.status == was.status
+    assert saved.result == was.result
