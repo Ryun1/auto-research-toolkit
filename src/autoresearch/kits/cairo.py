@@ -179,7 +179,7 @@ _REMOVAL = re.compile(r"deleted file mode |rename (?:from|to|old|new) |\+\+\+ /d
 _EPOCH = re.compile(r"\t(?:1969-12-31|1970-01-01) ")
 # What may not stand where only prose may: git skips a commit message or a mail
 # signature there, and so does the kit.
-_STRAY = re.compile(r"diff --|--- |\+\+\+ |@@|GIT binary patch|Binary files "
+_STRAY = re.compile(r"diff --|--- |\+\+\+ |@@|GIT binary patch|Binary files |Files .* differ$"
                     r"|(?:old|new|new file) mode |copy (?:from|to) "
                     r"|(?:dis)?similarity index |index [0-9a-f]+[.,]")
 
@@ -293,7 +293,8 @@ def check_patch(patch: str, surface, forbidden=(),
         parts = path.split("/")
         if path.startswith("/") or ".." in parts:
             return f"{path} escapes the repository"
-        if "" in parts or "." in parts:
+        # macOS opens `x/..namedfork/rsrc` as a second stream of the file x.
+        if "" in parts or "." in parts or "..namedfork" in _spelling(path).split("/"):
             return f"{path} is not a plain repository path"
         if (_matches(path, forbidden) or not _matches(path, surface)
                 or _matches(_spelling(path), [_spelling(p) for p in forbidden])):

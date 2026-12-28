@@ -157,6 +157,8 @@ def git_diff(path, *details, to=None):
               "LcmZQzWMT#Y01f~L", "", "literal 4", "LcmZQzWMT#Y01f~L", ""), "'GIT binary patch'"),
     (git_diff("src/a.cairo", "Binary files a/src/a.cairo and b/src/a.cairo differ"),
      "'Binary files"),
+    (git_diff("src/a.cairo", f"index {'1' * 40}..{'2' * 40} 100644",
+              "Files a/src/a.cairo and b/src/a.cairo differ"), "'Files a/"),
     (git_diff("src/verifier/n.cairo", "new file mode 100644", "index 0000000..e69de29"),
      "outside the edit surface"),
     (git_diff(V, "old mode 100644", "new mode 100755"), "outside the edit surface"),
@@ -191,6 +193,8 @@ def git_diff(path, *details, to=None):
     (headers("a/src//verifier/v.cairo", "b/src//verifier/v.cairo"),
      "not a plain repository path"),
     (headers("a//src/a.cairo", "b//src/a.cairo"), "escapes the repository"),
+    (headers("/dev/null", "b/src/a.cairo/..NamedFork/rsrc", "@@ -0,0 +1 @@\n+x\n"),
+     "not a plain repository path"),
     ((git_diff("src/a.cairo") + headers("a/src/a.cairo", "b/src/a.cairo"))
      .replace("\n", "\r\n"), "\\r'"),
     ("junk " + git_diff(V) + headers(f"a/{V}", f"b/{V}"), "outside the edit surface"),
