@@ -14,7 +14,7 @@ import os
 import shlex
 from pathlib import Path
 
-from . import attempts, budget, evaluator, holdout, runs, tamper
+from . import attempts, budget, evaluator, owned, runs, tamper
 from .claims import Claims, Lock
 from .entries import Event, Store
 from .errors import AutoresearchError
@@ -279,11 +279,7 @@ def complete(config, identity, session, report):
                 f"the assignment workspace edited the evaluator ({', '.join(drifted)}); "
                 "only harness debt may change what scores a run. Evidence retained, "
                 "restore the files or cancel")
-        protected = (paths.entries, paths.claims, paths.runs, paths.iterations, paths.workspaces,
-                     attempts.directory(config), paths.receipts, paths.holdout,
-                     *Store(paths.entries).private,
-                     *(paths.root / name for name in evaluator.files(config)),
-                     *(paths.root / name for name in holdout.files(config)))
+        protected = owned.paths(config)
         with attempts.claims(config, session)._lock():
             attempts.live_claim(config, row)
             if dt.datetime.now(dt.UTC) > dt.datetime.fromisoformat(row["ceiling"]["expires"]):

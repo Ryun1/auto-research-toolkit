@@ -458,7 +458,8 @@ every inbox file past 64 KiB that terminal evidence belongs in
 `data/artifacts/`; a bare `mv` dangles the memos and sources that cite it.
 `ar relocate inbox/<file>` performs the whole surgery: every refusal checked
 up front (destination exists, destination still inside the inbox, source
-outside the inbox, destination outside the domain root, missing reason),
+outside the inbox, destination outside the domain root or the findings lane,
+destination on a path the coordinator owns, missing reason),
 then the move, then every recorded pointer rewritten — including closed
 entries' `result.memo` — through the atomic record save with a history
 event, then the views re-rendered, so `validate` follows clean (QSB H32).
@@ -766,7 +767,9 @@ anything.
 regex matches `docs/` and not `guides/`, so distilling into `guides/` would put
 a scaffolding-lane file on every branch that also carries findings, and a mixed
 branch is refused (H51). A distilled skill is derived from findings and
-publishes with them; hand-written guides stay where they are.
+publishes with them; hand-written guides stay where they are. Being inside the
+lane does not open it to evidence: agents load a skill as instructions, so a
+worker's output, an `ar evidence import` or an `ar relocate` into it is refused.
 
 ## Filing defects upstream: the field-to-core loop
 

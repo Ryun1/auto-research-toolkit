@@ -257,6 +257,8 @@ class Paths:
     #: the holdout's rows and verdicts (#38): coordinator state no slot
     #: receives, so the search never reads a holdout value.
     holdout: pathlib.Path
+    #: the goal file `[domain] goal` names
+    goal: pathlib.Path
 
 
 @dataclass
@@ -508,6 +510,7 @@ class DomainConfig:
                 f"as no seam at all. Move {misplaced} above the [domain] table.")
 
         state = data.get("state") or {}
+        goal_rel = domain.get("goal", "goal.yaml")
         paths = Paths(
             root=root,
             entries=root / state.get("entries", "state/entries"),
@@ -517,13 +520,12 @@ class DomainConfig:
             iterations=root / state.get("iterations", "state/iterations"),
             workspaces=root / state.get("workspaces", ".ar/workspaces"),
             receipts=root / state.get("receipts", ".ar/receipts"),
-            holdout=root / state.get("holdout", ".ar/holdout"))
+            holdout=root / state.get("holdout", ".ar/holdout"),
+            goal=root / goal_rel)
 
-        goal_rel = domain.get("goal", "goal.yaml")
-        goal_path = root / goal_rel
-        if not goal_path.exists():
+        if not paths.goal.exists():
             raise ConfigError(f"domain.goal points at {goal_rel!r}, which does not exist")
-        goal = Goal.from_dict(yaml.safe_load(goal_path.read_text()) or {})
+        goal = Goal.from_dict(yaml.safe_load(paths.goal.read_text()) or {})
 
         raw_tracks = data.get("tracks") or []
         if not raw_tracks:
