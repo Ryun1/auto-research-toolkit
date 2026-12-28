@@ -28,9 +28,16 @@ What loading refuses, each by name:
 - an id prefix declared by two domains in the workspace. Unique prefixes are
   what let an id like `C1` name one entry across the workspace with no
   namespace syntax.
+
+Two paths to a domain's root are compared by asking the disk, never by their
+spelling: macOS opens `DOMAINS/a` as `domains/a`, `Path.resolve()` keeps the
+caller's case, and a member not recognised as one runs without the umbrella's
+`human_only` and `never_push_remotes` rules. Folding names instead would be
+wrong on Linux, where those are two directories.
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import tomllib
@@ -47,12 +54,56 @@ if TYPE_CHECKING:
 UMBRELLA_PATH = "."
 
 
+def _disk_id(path: pathlib.Path) -> tuple[int, int]:
+    """Which directory `path` is, however it is spelled. One that cannot be
+    asked about is refused: "not the same" would let a member load without its
+    umbrella's safety rules -- fail-open."""
+    try:
+        stat = os.stat(path)
+    except OSError as exc:
+        raise ConfigError(
+            f"cannot tell which directory {path} is ({exc}); a domain is not "
+            "loaded without knowing which umbrella's safety rules cover it"
+        ) from None
+    return stat.st_dev, stat.st_ino
+
+
+def same_dir(a: pathlib.Path, b: pathlib.Path) -> bool:
+    """Whether two paths to existing directories are the same directory."""
+    return a == b or _disk_id(a) == _disk_id(b)
+
+
+def below(path: pathlib.Path, root: pathlib.Path) -> pathlib.Path | None:
+    """`path` relative to `root` when it is `root` or inside it, else None.
+    Either may not exist yet (`ar init --member`): a directory nobody has made
+    is the same as none on the disk."""
+    if path.is_relative_to(root):
+        return path.relative_to(root)
+    if not _made(root):
+        return None
+    for ancestor in (path, *path.parents):
+        if _made(ancestor) and same_dir(ancestor, root):
+            return path.relative_to(ancestor)
+    return None
+
+
+def _made(path: pathlib.Path) -> bool:
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass                # it may be there; `_disk_id` refuses it by name
+    return True
+
+
 def _expand(root: pathlib.Path, globs, strict: bool) -> dict[str, pathlib.Path]:
     """Member directories matched by `globs`, keyed by their path relative to
     `root`, in glob order. `strict` refuses every problem; otherwise a glob
     that matches badly just contributes nothing (used while walking up, where
     a malformed umbrella is reported when it is loaded, not when passed)."""
     found: dict[str, pathlib.Path] = {}
+    seen: set[tuple[int, int]] = set()
     for pattern in globs:
         if pathlib.PurePath(pattern).is_absolute():
             if strict:
@@ -74,9 +125,10 @@ def _expand(root: pathlib.Path, globs, strict: bool) -> dict[str, pathlib.Path]:
                 f"under {root}")
         for match in matches:
             resolved = match.resolve()
-            if resolved == root:
+            rel = below(resolved, root)
+            if rel == pathlib.Path():
                 continue        # the umbrella is not its own member
-            if not resolved.is_relative_to(root):
+            if rel is None:
                 if strict:
                     raise ConfigError(
                         f"[domains] member glob {pattern!r} matches {match}, "
@@ -93,11 +145,14 @@ def _expand(root: pathlib.Path, globs, strict: bool) -> dict[str, pathlib.Path]:
                 if strict:
                     raise ConfigError(
                         f"[domains] member glob {pattern!r} matches "
-                        f"{resolved.relative_to(root).as_posix()}, which has "
+                        f"{rel.as_posix()}, which has "
                         f"no {CONFIG_NAME}; narrow the glob or scaffold the "
                         "member")
                 continue
-            found.setdefault(resolved.relative_to(root).as_posix(), resolved)
+            # `domains/*` and `Domains/a` may both reach one directory.
+            if (which := _disk_id(resolved)) not in seen:
+                seen.add(which)
+                found[rel.as_posix()] = resolved
     return found
 
 
@@ -171,6 +226,13 @@ def _declared_globs(config_path: pathlib.Path) -> tuple[str, ...]:
     return _globs_in(_read_raw(config_path))
 
 
+def _lists(candidate: pathlib.Path, globs, root: pathlib.Path) -> bool:
+    """Whether the member globs of the `domain.toml` in `candidate` match the
+    domain at `root`."""
+    return any(same_dir(root, member)
+               for member in _expand(candidate, globs, strict=False).values())
+
+
 def umbrella_raw(root) -> tuple[pathlib.Path, dict] | None:
     """The root and raw TOML of the umbrella whose member globs match `root`,
     found by the same walk as `Workspace.for_domain`; None outside one.
@@ -190,7 +252,7 @@ def umbrella_raw(root) -> tuple[pathlib.Path, dict] | None:
         globs = _globs_in(data)
         if not globs:
             continue
-        if root in _expand(candidate, globs, strict=False).values():
+        if _lists(candidate, globs, root):
             return candidate, data
     return None
 
@@ -237,10 +299,22 @@ class Workspace:
     def path_of(self, config: DomainConfig) -> str:
         """`config`'s path in this workspace, as `domains()` names it."""
         for path, member in self.domains():
-            if member.paths.root == config.paths.root:
+            if same_dir(member.paths.root, config.paths.root):
                 return path
         raise ConfigError(f"{config.paths.root} is not in the workspace at "
                           f"{self.root}")
+
+    def at(self, path: str) -> tuple[str, DomainConfig] | None:
+        """The domain a person names by `path`, relative to the umbrella, with
+        its path as `domains()` spells it; None when no domain is there."""
+        domains = dict(self.domains())
+        if path in domains:
+            return path, domains[path]
+        named = self.root / path
+        if not _made(named):
+            return None
+        return next(((known, config) for known, config in domains.items()
+                     if same_dir(named, config.paths.root)), None)
 
     def owner_of(self, entry_id: str) -> tuple[str, DomainConfig] | None:
         """The domain whose track prefix `entry_id` carries, with its path;
@@ -289,8 +363,7 @@ class Workspace:
             globs = _declared_globs(config_path)
             if not globs:
                 continue
-            matched = _expand(candidate, globs, strict=False)
-            if root not in matched.values():
+            if not _lists(candidate, globs, root):
                 continue
             # Everything wrong up there is the umbrella's, not this domain's:
             # its own load, its globs, its members, its prefixes.
@@ -301,7 +374,7 @@ class Workspace:
             # Keep the caller's object: a verb that already loaded its own
             # config must not be handed a second copy of it.
             for path, member in workspace.members.items():
-                if member.paths.root == root:
+                if same_dir(member.paths.root, root):
                     workspace.members[path] = config
             return workspace
         return cls._with_members(config)
@@ -329,10 +402,11 @@ class Workspace:
 def _refuse_nested(members: dict[str, DomainConfig]) -> None:
     """A member inside another member's directory: `discover()` from inside
     it finds the inner one, and the outer one's lanes and paths reach in."""
-    roots = {path: m.paths.root for path, m in members.items()}
-    for inner, inner_root in roots.items():
+    roots = {path: _disk_id(m.paths.root) for path, m in members.items()}
+    for inner, config in members.items():
+        above = {_disk_id(parent) for parent in config.paths.root.parents}
         for outer, outer_root in roots.items():
-            if inner != outer and inner_root.is_relative_to(outer_root):
+            if outer_root in above:
                 raise ConfigError(
                     f"member {inner} is inside member {outer}; member domains "
                     "nest one level only")
@@ -402,7 +476,7 @@ def foreign_owner(workspace: Workspace | None, config: DomainConfig,
     if workspace is None:
         return None
     owner = workspace.owner_of(entry_id)
-    if owner is None or owner[1].paths.root == config.paths.root:
+    if owner is None or same_dir(owner[1].paths.root, config.paths.root):
         return None
     return owner
 
@@ -443,7 +517,7 @@ def rows(workspace: Workspace, current: DomainConfig | None = None) -> list[dict
             "closed": closed,
             "unreadable": len(problems),
             "current": (current is not None
-                        and config.paths.root == current.paths.root),
+                        and same_dir(config.paths.root, current.paths.root)),
         })
     return out
 

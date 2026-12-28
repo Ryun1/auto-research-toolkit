@@ -846,11 +846,12 @@ def init_member(umbrella: DomainConfig, rel: str, prefix: str,
             f"--member {rel!r} is absolute; give a path relative to the "
             f"umbrella at {root}, like domains/<name>")
     target = (root / rel).resolve()
-    if target == root or not target.is_relative_to(root):
+    inside = members_mod.below(target, root)
+    if inside is None or inside == pathlib.Path():
         raise ConfigError(
             f"--member {rel!r} is not below the umbrella at {root}; a member "
             f"lives inside its umbrella, like domains/<name>")
-    rel = target.relative_to(root).as_posix()
+    rel = inside.as_posix()
     if (target / "domain.toml").exists():
         raise ConfigError(
             f"{target / 'domain.toml'} already exists. `ar init --member` "
@@ -862,12 +863,12 @@ def init_member(umbrella: DomainConfig, rel: str, prefix: str,
     # non-member directories (`labs/x`) are fine.
     for path, config in workspace.members.items():
         member_root = config.paths.root
-        if target.is_relative_to(member_root):
+        if members_mod.below(target, member_root) is not None:
             raise ConfigError(
                 f"--member {rel!r} is inside member {path}; member domains "
                 f"nest one level only -- pick a directory outside every "
                 f"member, like domains/<name>")
-        if member_root.is_relative_to(target):
+        if members_mod.below(member_root, target) is not None:
             raise ConfigError(
                 f"--member {rel!r} contains member {path}; member domains "
                 f"nest one level only -- pick a directory that holds no "
@@ -942,9 +943,7 @@ def init_member(umbrella: DomainConfig, rel: str, prefix: str,
         written.extend(write_views(DomainConfig.load(target), []))
 
         config_path = root / "domain.toml"
-        covered = target in members_mod._expand(
-            root, umbrella.members, strict=False).values()
-        if not covered:
+        if not members_mod._lists(root, umbrella.members, target):
             text = config_path.read_text()
             config_path.write_text(_with_member(text, rel, config_path))
     except BaseException:

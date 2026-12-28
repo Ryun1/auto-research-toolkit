@@ -25,11 +25,50 @@ Rule kinds:
 from __future__ import annotations
 
 import fnmatch
+import posixpath
 import re
 import shlex
 from dataclasses import dataclass, field
 
 from .errors import ConfigError, PolicyError
+
+#: A URL inside a token. Its `//` and `..` belong to a server, not to a disk;
+#: `bin/x://y` is a path, so a scheme does not start after a slash.
+_URL = re.compile(r"(?<![\w/+.-])[A-Za-z][A-Za-z0-9+.-]*://")
+#: What precedes the path in `--out=a//b` and `OUT=a//b`.
+_ASSIGNED = re.compile(r"-[^/=]*=|[A-Za-z_]\w*=")
+
+
+def _spellings(token: str) -> tuple[str, str, str]:
+    """`token` with its path written the short way, so that `bin//submit`,
+    `bin/./submit` and `bin/x/../submit` are one: bare (`bin/submit`), with a
+    leading `./` where the token has one, and with a `./` on any relative
+    path. A regex may be anchored on the `./` that was typed; a literal
+    `./bin/submit` also means `bin/submit`, but `./b*` does not mean `bash`.
+    By name only: nothing is resolved through a symlink."""
+    if "/" not in token or _URL.search(token):
+        return token, token, token
+    assigned = _ASSIGNED.match(token)
+    head = assigned.group() if assigned else ""
+    path = re.sub("/+", "/", token[len(head):])
+    bare = posixpath.normpath(path) if path else ""
+    dotted = bare if path.startswith("/") else f"./{bare}"
+    return (head + bare, head + (dotted if path.startswith("./") else bare),
+            head + dotted)
+
+
+def _respell(tokens) -> list[str]:
+    """The three `_spellings` of a whole command."""
+    each = [_spellings(token) for token in tokens]
+    return [" ".join(spelling[i] for spelling in each) for i in range(3)]
+
+
+def _reads(command: str, pattern: str) -> bool:
+    """Whether `command` is `pattern`, starts with it or matches it as a glob,
+    ignoring case."""
+    command, pattern = command.casefold(), pattern.casefold()
+    return (fnmatch.fnmatchcase(command, pattern)
+            or f"{command} ".startswith(f"{pattern} "))
 
 
 @dataclass(frozen=True)
@@ -111,6 +150,17 @@ class Policy:
         too, so a rule written as a regex can catch an alias or a wrapper script.
         The brief this generalises spells the evasion out -- "no aliases, no
         scripts that call it" -- so the check must not be a bare equality test.
+
+        A rule also holds for the other spellings of its command: with paths
+        shortened (`_spellings`) and case ignored, since macOS runs `bin/SUBMIT`
+        as `bin/submit`. Both are done on every platform, because a domain
+        moves between them. The accepted cost is that Linux also refuses a
+        command that differs from a human-only one only by case, and every
+        platform one that differs only by the case of a flag (`-F`, `-f`).
+
+        This closes routes around a rule; it is not a sandbox. What a command
+        runs in its turn -- `sh -c`, a variable, a symlink, a wrapper script --
+        is not looked into.
         """
         raw = command if isinstance(command, str) else " ".join(map(str, command))
         try:
@@ -118,11 +168,18 @@ class Policy:
         except ValueError:
             tokens = raw.split()
         normalised = " ".join(tokens)
+        bare, typed, explicit = _respell(tokens)
         for rule in self.human_only:
             if (fnmatch.fnmatch(normalised, rule.pattern)
                     or normalised.startswith(rule.pattern + " ")
                     or normalised == rule.pattern
-                    or re.search(rule.pattern, raw)):
+                    or _reads(bare, rule.pattern)
+                    or _reads(explicit, _respell(rule.pattern.split())[2])
+                    # Not folded into the next line: a pattern such as `[^a]`
+                    # matches less when case is ignored.
+                    or re.search(rule.pattern, raw)
+                    or any(re.search(rule.pattern, form, re.IGNORECASE)
+                           for form in (raw, bare, typed))):
                 raise PolicyError(
                     f"refused: {raw!r} is human-only.\n  {rule.describe()}\n"
                     "  An agent may prepare and recommend this action, never take it.")

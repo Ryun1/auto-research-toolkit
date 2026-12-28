@@ -246,12 +246,12 @@ def cmd_domains_show(args):
     from . import members
     config = _load(args)
     workspace = members.Workspace.for_domain(config)
-    path = args.path or workspace.path_of(config)
-    chosen = dict(workspace.domains()).get(path)
-    if chosen is None:
+    found = workspace.at(args.path or workspace.path_of(config))
+    if found is None:
         raise ConfigError(
-            f"no domain at {path!r} in the workspace at {workspace.root}; "
+            f"no domain at {args.path!r} in the workspace at {workspace.root}; "
             f"known paths: {', '.join(p for p, _ in workspace.domains())}")
+    path, chosen = found
     rows = members.effective_rows(chosen)
     if args.json:
         print(json.dumps({"path": path, "rows": rows}, indent=2, default=str))
