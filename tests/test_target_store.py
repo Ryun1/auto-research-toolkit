@@ -1,6 +1,7 @@
 """`refresh_seconds` holds across processes: one probe serves every reader until
 the reading ages out or what it depends on changes. The target decides when a
 campaign stops, so each way a stored value could be wrong has a test."""
+import datetime as dt
 import json
 import math
 import shutil
@@ -10,7 +11,7 @@ import time
 
 import pytest
 
-from autoresearch import cli
+from autoresearch import cli, epochs, evaluator
 from autoresearch.config import DomainConfig
 from autoresearch.driver.loop import Coordinator
 from autoresearch.errors import AutoresearchError
@@ -293,3 +294,149 @@ def test_with_no_probe_an_old_reading_is_not_served():
     assert target.resolve(now=59) == 5.0
     with pytest.raises(GoalError, match="needs a probe"):
         target.resolve(now=60)
+
+
+# -- the measurement epoch -------------------------------------------------------
+
+@pytest.fixture
+def versioned(root):
+    """A benchmark whose target moves with its revision: 100 under v1, 7 after."""
+    _edit(root / "domain.toml", "[commands]\n",
+          '[commands]\nbenchmark_revision = "cat rev"\n')
+    (root / "rev").write_text("v1\n")
+    (root / "bin/probe-target").write_text(
+        "#!/bin/sh\necho x >> bin/probes\n"
+        "case $(cat rev) in v1) echo 100;; *) echo 7;; esac\n")
+    epochs._REVISIONS.clear()
+    yield root
+    epochs._REVISIONS.clear()
+
+
+def _move_benchmark(root):
+    (root / "rev").write_text("v2\n")
+    epochs._REVISIONS.clear()             # a new process, or a minute later
+
+
+def test_a_new_epoch_is_not_met_against_the_old_epochs_target(versioned, capsys):
+    """The false win: rows measured under v2, judged against v1's target."""
+    from autoresearch.runs import RunRecord, append
+    assert cli.main(["--domain", str(versioned), "board"]) == 0
+    _move_benchmark(versioned)
+    config = DomainConfig.load(versioned)
+    sha, revision = epochs.current_key(config)
+    append(config.paths.runs / "s.jsonl", RunRecord(
+        id="r1", metrics={"ops": 50.0, "peak": 1.0}, session="s", entry="Q1",
+        provenance={"host": "local", "evaluator_sha": sha,
+                    "benchmark_revision": revision}))
+    capsys.readouterr()
+    assert cli.main(["--domain", str(versioned), "budget"]) == 0
+    out = capsys.readouterr().out
+    assert "goal-met" not in out and "running" in out
+
+
+def test_a_running_process_probes_again_in_a_new_epoch(versioned):
+    config = DomainConfig.load(versioned)
+    loop = Coordinator(config, ToyBrain(config), probe_target=cli._make_probe(config))
+    assert loop._target() == loop._target() == 100.0
+    assert (versioned / "bin/probes").read_text() == "x\n"
+    _move_benchmark(versioned)
+    assert loop._target() == 7.0
+
+
+def test_an_edited_evaluator_is_a_new_epoch(root):
+    config = DomainConfig.load(root)
+    _read(root)
+    script = root / evaluator.files(config)[0]
+    script.write_text(script.read_text() + "\n# moved\n")
+    assert _read(root) == 1002.0
+
+
+@pytest.mark.parametrize("last_known", [True, False])
+def test_an_unknown_epoch_is_no_cache_and_adds_no_output(
+        versioned, capsys, monkeypatch, last_known):
+    """A revision command that fails still falls back, or refuses, exactly as
+    it does for a goal with a fixed target, which never asks for a key."""
+    if last_known:
+        _read(versioned)
+        before = _stored(versioned)
+    epochs._REVISIONS.clear()
+    (versioned / "rev").unlink()
+    probes = versioned / "bin/probes"
+    probes.write_text("")
+    _edit(versioned / "bin/probe-target", "case $(cat rev) in v1) echo 100;; *) echo 7;; esac",
+          "echo 100")
+
+    def output():
+        code = cli.main(["--domain", str(versioned), "board"])
+        out, err = capsys.readouterr()
+        return code, out, err
+    first, second = output(), output()
+    assert first == second and probes.read_text() == "x\nx\n"
+    if last_known:
+        assert first[0] == 0 and "using the last known benchmark revision" in first[2]
+        assert _stored(versioned) == before
+    else:
+        assert first[0] == 2 and "[commands] benchmark_revision failed" in first[2]
+        assert not (versioned / ".ar/target.json").exists()
+    monkeypatch.setattr(cli, "_probe_target", lambda config: 100.0)
+    assert output() == first
+
+
+# -- a pull, and a race ----------------------------------------------------------
+
+def test_a_pull_that_fetches_shows_on_the_next_board(root, monkeypatch, capsys):
+    from autoresearch import challenge
+    toml = root / "domain.toml"
+    toml.write_text(toml.read_text() + '\n[challenge]\nsource = "yukon"\n')
+    record = [100.0]
+    monkeypatch.setattr(challenge, "_fetch", lambda url, timeout: "")
+    monkeypatch.setitem(challenge._PARSE, "yukon", lambda url, text, benchmark:
+                        challenge.Snapshot(
+                            source="yukon", challenge="c", url=url,
+                            fetched_at=dt.datetime.now(dt.UTC).isoformat(),
+                            record=challenge.Record(record[0])))
+    monkeypatch.setattr(cli, "_make_probe", lambda config, env=None: (
+        lambda command: challenge.target_value(
+            *cli._challenge_params(config), config.paths.root)))
+
+    def pull(*flags):
+        assert cli.main(["--domain", str(root), "challenge", "pull", *flags]) == 0
+        return capsys.readouterr().out
+    pull()
+    assert _read(root) == 100.0
+    record[0] = 50.0
+    assert ": cached" in pull()
+    assert (root / ".ar/target.json").exists(), "nothing was fetched"
+    assert ": fetched" in pull("--force")
+    assert _read(root) == 50.0
+
+
+def test_dropping_the_reading_is_never_an_error(root):
+    store = TargetStore(DomainConfig.load(root))
+    store.drop()
+    (root / ".ar/target.json").mkdir(parents=True)
+    store.drop()
+
+
+def test_a_slow_older_probe_does_not_replace_a_newer_reading(root):
+    config = DomainConfig.load(root)
+    now = time.time()
+
+    def slow(command):
+        fast = DomainConfig.load(root)
+        fast.goal.target.resolve(lambda _: 50.0, now=now - 5, store=TargetStore(fast))
+        return 100.0
+    config.goal.target.resolve(slow, now=now - 10, store=TargetStore(config))
+    assert _stored(root)["value"] == 50.0
+    assert _read(root) == 50.0
+
+
+@pytest.mark.parametrize("changes", [{"at": 1000}, {"at": -5, "key": "another"}])
+def test_a_later_reading_that_is_future_or_foreign_is_replaced(root, changes):
+    """Both are dated after this probe began; neither says anything about it."""
+    _read(root)
+    now = time.time()
+    _rewrite(root, **{**changes, "at": now + changes["at"]})
+    config = DomainConfig.load(root)
+    config.goal.target.resolve(lambda _: 5.0, now=now - 10, store=TargetStore(config))
+    assert _stored(root)["value"] == 5.0

@@ -374,6 +374,10 @@ def cmd_challenge_pull(args):
     snapshot, action = challenge_mod.pull(
         *_challenge_params(config), config.paths.root,
         force=args.force)
+    if action == "fetched":
+        # Otherwise the board shows the old record for up to refresh_seconds
+        # after a pull that printed the new one.
+        TargetStore(config).drop()
     print(f"{snapshot.source}/{snapshot.challenge}"
           + (f"/{snapshot.benchmark}" if snapshot.benchmark else "")
           + f": {action}")

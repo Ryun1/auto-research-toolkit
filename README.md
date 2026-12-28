@@ -512,11 +512,20 @@ It splits on the harness's two enforcement classes:
   can be one line — `exec ar challenge target` — and goal.yaml's
   `refresh_seconds` governs the cadence across processes: the loop, `ar board`,
   `ar budget`, `ar holdout check` and `ar ui` share the last reading in
-  `.ar/target.json` (`ar ui` reads it and never writes it). Editing the probe
-  script, its command or `[challenge]` makes that reading stale at once; a
-  change in a file the probe itself reads shows after `refresh_seconds`, or
-  after deleting `.ar/target.json`. `stop_when` keeps its meaning: "met" is met
-  against the *current* record, not the number someone hand-copied last week.
+  `.ar/target.json` (`ar ui` reads it and never writes it). The probe runs again
+  at once when its command, `[challenge]`'s source, url or benchmark, or the
+  measurement epoch changes, and when its script is edited. The script is the
+  command's first word, or else its second, if that is a relative path to a file
+  inside the domain: `bin/probe-target` and `python bin/probe.py` are
+  recognised, `python -u bin/probe.py`, `uv run bin/probe.py` and an absolute
+  path are not. Any other change shows after `refresh_seconds`, or after
+  deleting `.ar/target.json`. `ar challenge pull` deletes it when it fetches; an
+  `ar loop` or `ar ui` already running keeps the reading it holds until that ages
+  out or another command stores a newer one. The two windows add up: a probe
+  that wraps `ar challenge target` may read a snapshot already `[challenge]
+  refresh_seconds` old, so even while the source answers, the target can be as
+  old as both `refresh_seconds` together. `stop_when` keeps its meaning: "met" is
+  met against the *current* record, not the number someone hand-copied last week.
   There is deliberately no second refresh path: the loop itself never fetches,
   and `orient` reads the cache only.
 - **Advisory.** The record, the top-of-board saturation, and the source's own

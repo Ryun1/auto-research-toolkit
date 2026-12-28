@@ -89,14 +89,15 @@ class Target:
 
         A reading counts while its key still matches and it is younger than
         `refresh_seconds`. One dated in the future has no known age, so it is
-        stale. Past that the probe runs, and its failure is the caller's to
+        stale, and a store that cannot name a key now (None) neither gives nor
+        keeps one. Past that the probe runs, and its failure is the caller's to
         see: an old value is never served in its place."""
         if self.value is not None:
             return float(self.value)
         now = time.time() if now is None else now
         key = self.source if store is None else store.key(self.source)
         fresh = [r for r in (self._held, store.load() if store else None)
-                 if r is not None and r.key == key
+                 if r is not None and key is not None and r.key == key
                  and 0 <= now - r.at < self.refresh_seconds]
         if fresh:
             # The newer of the two, so a long-running loop or `ar ui` follows
@@ -106,7 +107,7 @@ class Target:
             raise GoalError(
                 f"target source {self.source!r} needs a probe and none was given")
         value = float(probe(self.source))
-        if math.isfinite(value):
+        if key is not None and math.isfinite(value):
             # Key and time are from before the probe ran: a script edited or a
             # frontier moved meanwhile makes the reading stale, never fresher.
             self._held = Reading(key, value, now)
