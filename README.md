@@ -458,7 +458,8 @@ every inbox file past 64 KiB that terminal evidence belongs in
 `data/artifacts/`; a bare `mv` dangles the memos and sources that cite it.
 `ar relocate inbox/<file>` performs the whole surgery: every refusal checked
 up front (destination exists, destination still inside the inbox, source
-outside the inbox, destination outside the domain root, missing reason),
+outside the inbox, destination outside the domain root or the findings lane,
+destination on a path the coordinator owns, missing reason),
 then the move, then every recorded pointer rewritten — including closed
 entries' `result.memo` — through the atomic record save with a history
 event, then the views re-rendered, so `validate` follows clean (QSB H32).
