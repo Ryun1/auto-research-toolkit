@@ -728,6 +728,22 @@ class Store:
         self.dir = pathlib.Path(directory)
         self.cache = cache
 
+    @property
+    def lock_dir(self) -> pathlib.Path:
+        return self.dir.parent / ".locks"
+
+    @property
+    def cache_dir(self) -> pathlib.Path:
+        return self.dir.parent / ".cache"
+
+    @property
+    def private(self) -> tuple[pathlib.Path, ...]:
+        """What the store keeps beside the entries for itself. No worker output
+        or evidence import may land here, even in a domain whose findings lane
+        covers all of `state/`: a crafted parse would be read as the record,
+        and a planted lock would stall every writer."""
+        return (self.lock_dir, self.cache_dir)
+
     def path(self, entry_id: str) -> pathlib.Path:
         return self.dir / f"{entry_id}.yaml"
 
@@ -779,6 +795,10 @@ class Store:
             entry = Entry.from_dict(data or {})
         except (SchemaError, TypeError, yaml.YAMLError) as exc:
             raise SchemaError(f"{path}: {exc}") from exc
+        if frozen is not None and not {"created", "updated"} <= data.keys():
+            # A file that states no time is given this one, once: remembered as
+            # the bare document, it would be a different "now" on every scan.
+            frozen = None
         _ENTRY_CACHE.setdefault(str(self.dir.resolve()), {})[path.name] = \
             (signature, entry.to_dict() if frozen is None else frozen)
         return entry
@@ -826,7 +846,7 @@ class Store:
         from .claims import Lock
         entry.__post_init__()
         self.dir.mkdir(parents=True, exist_ok=True)
-        lock = Lock(self.dir.parent / ".locks" / f"{entry.id}.lock",
+        lock = Lock(self.lock_dir / f"{entry.id}.lock",
                     holder=f"entry write (pid {os.getpid()})",
                     timeout=10.0, stale_after=120.0)
         with lock:
@@ -894,7 +914,7 @@ class Store:
         or a dedupe read before filing must still hold when the entry lands.
         Short-held, like the per-entry write lock."""
         from .claims import Lock
-        return Lock(self.dir.parent / ".locks" / "filing.lock", holder=holder,
+        return Lock(self.lock_dir / "filing.lock", holder=holder,
                     timeout=30.0, stale_after=120.0)
 
     def create(self, entry: Entry, renumber: bool = False) -> pathlib.Path:
@@ -965,7 +985,7 @@ class Store:
         disk = None
         if self.cache is not None:
             from .parsecache import ParseCache
-            disk = ParseCache(self.dir.parent / ".cache", writable=self.cache == "rw")
+            disk = ParseCache(self.cache_dir, writable=self.cache == "rw")
         out, seen = [], set()
         paths = sorted(self.dir.glob("*.yaml"))
         for path in paths:

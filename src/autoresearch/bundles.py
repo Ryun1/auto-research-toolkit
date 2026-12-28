@@ -365,9 +365,11 @@ def protected_paths(config) -> tuple:
     that score a run or prove it was measured (#41) -- the same set harvest
     protects."""
     from . import evaluator, holdout
+    from .entries import Store
     paths = config.paths
     return (paths.entries, paths.claims, paths.runs, paths.iterations,
             paths.workspaces, paths.receipts, paths.holdout,
+            *Store(paths.entries).private,
             *(paths.root / name for name in evaluator.files(config)),
             *(paths.root / name for name in holdout.files(config)))
 

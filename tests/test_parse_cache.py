@@ -6,6 +6,7 @@ starts out.
 """
 import datetime as dt
 import hashlib
+import itertools
 import json
 import multiprocessing
 import os
@@ -13,6 +14,7 @@ import pathlib
 import sqlite3
 import subprocess
 import threading
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -139,6 +141,24 @@ def test_a_save_after_a_hit_is_guarded(filled, parses):
     assert path.read_text() == theirs
 
 
+def test_a_time_the_file_does_not_state_is_the_same_on_every_scan(store, monkeypatch):
+    """`created` and `updated` default to now. One process must not see a
+    different now on each scan, whether the document came from the file, from
+    the cache on disk or from memory."""
+    start, ticks = dt.datetime(2026, 1, 1, tzinfo=dt.UTC), itertools.count()
+    # Under `_now`, which the dataclass bound when it was made.
+    monkeypatch.setattr(entries, "dt", SimpleNamespace(UTC=dt.UTC, datetime=SimpleNamespace(
+        now=lambda tz: start + dt.timedelta(seconds=next(ticks)))))
+    store.dir.mkdir(parents=True, exist_ok=True)
+    store.path("Q1").write_text("id: Q1\ntrack: research\ntitle: t\n")
+    for _ in range(2):                     # parsed, then read from disk
+        _fresh_process()
+        first, second, third = (store.all()[0] for _ in range(3))
+        assert (first.created, first.updated) == (second.created, second.updated) \
+            == (third.created, third.updated)
+    assert next(ticks) > 0                 # the clock really was asked
+
+
 # -- a miss --------------------------------------------------------------------
 
 def test_an_edit_of_the_same_size_and_mtime_is_parsed(filled, parses):
@@ -260,6 +280,23 @@ def test_an_emptied_ignore_file_is_written_again(filled):
     assert ignore.read_text() == "*\n"
 
 
+@pytest.mark.parametrize("theirs", [{".gitignore": "tmp/\n"}, {"notes.txt": "mine"}])
+def test_a_cache_directory_that_is_somebody_elses_is_left_alone(
+        tmp_path, parses, theirs):
+    """Entries at `dom/entries` put the cache at `dom/.cache`, which another
+    tool may already own. A `*` written there would hide its files from git."""
+    directory = tmp_path / "dom" / ".cache"
+    directory.mkdir(parents=True)
+    for name, text in theirs.items():
+        (directory / name).write_text(text)
+    store = Store(tmp_path / "dom" / "entries")
+    make_entry(store, "Q1")
+    for n in (1, 2):
+        _fresh_process()
+        assert _titles(store) == {"Q1": "Q1 title"} and len(parses) == n
+    assert {p.name: p.read_text() for p in directory.iterdir()} == theirs
+
+
 def test_a_read_only_store_uses_it_and_changes_nothing(filled, parses):
     path = filled.path("Q1")
     path.write_text(path.read_text().replace("Q1 title", "Q1 new title"))
@@ -293,6 +330,41 @@ def test_a_corrupt_file_is_replaced(filled, parses, damage):
     _fresh_process()
     del parses[:]
     assert len(filled.all()) == 3 and parses == []
+
+
+def test_a_file_cut_short_anywhere_is_replaced(sandbox, store, parses):
+    """A file that ends inside a page is an I/O error to SQLite, not a corrupt
+    database: it was taken for a failing disk, and parsed around for good."""
+    for n in range(1, 13):
+        make_entry(store, f"Q{n}", hypothesis="word " * 300)
+    _fresh_process()
+    expected = _titles(store)
+    path = _db(store)
+    good = path.read_bytes()
+    stuck = []
+    for cut in range(1, len(good), 311):
+        path.write_bytes(good[:-cut])
+        for _ in range(3):                 # find it, replace it, use it
+            _fresh_process()
+            del parses[:]
+            assert _titles(store) == expected
+        if parses:
+            stuck.append(cut)
+    assert stuck == []
+
+
+def test_a_failing_disk_is_not_a_damaged_file(filled, monkeypatch):
+    """Only a short read says the file is wrong; any other I/O error must not
+    cost a good cache."""
+    def failing(*a, **kw):
+        exc = sqlite3.OperationalError("disk I/O error")
+        exc.sqlite_errorcode = sqlite3.SQLITE_IOERR_READ
+        raise exc
+
+    before = _db(filled).read_bytes()
+    monkeypatch.setattr(sqlite3, "connect", failing)
+    assert len(filled.all()) == 3
+    assert _db(filled).read_bytes() == before
 
 
 def test_a_database_of_another_shape_is_replaced(filled, parses):

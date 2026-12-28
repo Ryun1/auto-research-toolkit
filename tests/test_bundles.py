@@ -215,3 +215,20 @@ def test_evidence_import_protects_the_evaluator_receipts_and_holdout(sandbox):
     for path in (sandbox.paths.receipts, sandbox.paths.holdout,
                  sandbox.paths.root / "bin/measure"):
         assert str(path) in protected
+
+
+@pytest.mark.parametrize("private", [".cache", ".locks"])
+def test_evidence_import_never_lands_in_the_stores_own_directories(
+        sandbox, tmp_path, private, capsys):
+    """A findings lane over all of `state/` let an import put a crafted parse
+    or a lock where the store reads its own."""
+    from autoresearch import cli
+    _, archive, _ = prepared(tmp_path)
+    toml = sandbox.paths.root / "domain.toml"
+    toml.write_text(toml.read_text().replace("state/entries|state/iterations", "state"))
+    ar = ["--domain", str(sandbox.paths.root), "--session", "s", "evidence",
+          "import", str(archive), "--into"]
+    assert cli.main([*ar, f"state/{private}/imports"]) == 2
+    assert "overlaps coordinator state" in capsys.readouterr().err
+    assert not (sandbox.paths.root / "state" / private / "imports").exists()
+    assert cli.main([*ar, "state/other"]) == 0       # the lane does allow state/

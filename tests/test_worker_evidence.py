@@ -8,6 +8,7 @@ import pytest
 from autoresearch.budget import iteration_budget
 from autoresearch.driver.brain import Reply, Role
 from autoresearch.driver.loop import Coordinator, Iteration
+from autoresearch.lanes import Lanes
 from autoresearch.runs import RunRecord, append, read_all
 from autoresearch.workspaces import Pool
 from conftest import append_measured, make_entry
@@ -146,6 +147,29 @@ def test_unsafe_evidence_is_retained_not_published(sandbox, store, failure):
     assert (sandbox.paths.workspaces / "it1-Q1").exists()
     assert iteration.run_ids == []
     assert iteration.runs == 1
+
+
+@pytest.mark.parametrize("private", [".cache/entries-1.sqlite3", ".locks/Q2.lock"])
+@pytest.mark.parametrize("route", ["output", "memo"])
+def test_no_worker_output_lands_in_the_stores_own_directories(
+        sandbox, store, route, private):
+    """A findings lane over all of `state/` let a worker hand back a parse
+    cache the coordinator would then read as the record."""
+    sandbox.lanes = Lanes("^(data/runs|inbox|state)/")
+    name = f"state/{private}"
+
+    def worker(workspace, brief):
+        (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / name).write_text("crafted")
+        (workspace / "inbox/result.md").write_text("measured")
+        append_measured(sandbox, workspace / "data/runs/new.jsonl",
+                        record(outputs=[name] if route == "output" else []))
+        return report(**({"memo": name} if route == "memo" else {}))
+
+    _, iteration = dispatch(sandbox, store, worker)
+    assert iteration.verdicts["Q1"] == "refused"
+    assert any("overlaps coordinator state" in line for line in iteration.phases[0].detail)
+    assert not (sandbox.paths.root / name).exists()
 
 
 def test_worker_exception_retains_valid_rows_and_workspace(sandbox, store):

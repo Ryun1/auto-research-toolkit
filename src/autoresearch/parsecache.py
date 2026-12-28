@@ -100,12 +100,8 @@ class ParseCache:
         if not self.writable or not (self._new or gone):
             return
         try:
-            self.dir.mkdir(exist_ok=True)
-            # Before the database exists, and by content: a crash that left
-            # this file empty would otherwise show git the cache for good.
-            ignore = self.dir / ".gitignore"
-            if not ignore.exists() or ignore.read_text() != "*\n":
-                ignore.write_text("*\n")
+            if not self._claim_directory():
+                return
         except (OSError, ValueError):
             return
 
@@ -123,6 +119,24 @@ class ParseCache:
             db.executemany("delete from entries where name = ?", gone)
             db.commit()
         self._run("rwc", write)
+
+    def _claim_directory(self) -> bool:
+        """Make the directory and have it ignore itself, before a database is
+        in it for git to see. False when it is somebody else's: entries kept at
+        `dom/entries` put this at `dom/.cache`, a name other tools use too, and
+        a `*` written there would hide their files."""
+        self.dir.mkdir(exist_ok=True)
+        ignore = self.dir / ".gitignore"
+        said = ignore.read_text() if ignore.exists() else ""
+        if said == "*\n":
+            return True
+        # Empty or absent is a crash between the two writes only if nothing
+        # but a cache of ours is here.
+        if said or any(p != ignore and not p.match("entries-*.sqlite3")
+                       for p in self.dir.iterdir()):
+            return False
+        ignore.write_text("*\n")
+        return True
 
     def _load(self) -> dict[str, tuple]:
         try:
@@ -158,9 +172,11 @@ class ParseCache:
             db.text_factory = lambda raw: raw.decode("utf-8", "replace")
             return work(db)
         except sqlite3.Error as exc:
-            # SQLITE_ERROR is a table that is missing or not ours: a creation
-            # cut short, which would otherwise never be repaired.
-            damaged = (getattr(exc, "sqlite_errorcode", None) or 0) & 0xff in (
+            # SQLITE_ERROR is a table that is missing or not ours, and a short
+            # read is a page the file ends inside: writes cut short, which would
+            # otherwise never be repaired. Any other I/O error is the disk's.
+            code = getattr(exc, "sqlite_errorcode", None) or 0
+            damaged = code == sqlite3.SQLITE_IOERR_SHORT_READ or code & 0xff in (
                 sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_ERROR)
         except (OSError, ValueError):       # ValueError: a name SQLite cannot store
             damaged = False
