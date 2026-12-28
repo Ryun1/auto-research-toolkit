@@ -41,6 +41,12 @@ from dataclasses import dataclass
 
 from .errors import ClaimError
 
+#: Git options for every `worktree add`. A checkout writes one file at a time by
+#: default and a domain can track hundreds of thousands, with the pool lock held
+#: meanwhile. 0 is one worker per logical core; git's own threshold leaves small
+#: trees sequential, and a git older than 2.32 ignores the key.
+PARALLEL_CHECKOUT = ("-c", "checkout.workers=0")
+
 
 def _git(root, *args, check=True):
     return subprocess.run(["git", *args], cwd=root, capture_output=True,
@@ -183,8 +189,8 @@ class Pool:
         self.root.mkdir(parents=True, exist_ok=True)
         if self.git:
             branch = f"ar/{name}"
-            _git(self.config.paths.root, "worktree", "add", "-q", "-b", branch,
-                 str(path), "HEAD")
+            _git(self.config.paths.root, *PARALLEL_CHECKOUT, "worktree", "add",
+                 "-q", "-b", branch, str(path), "HEAD")
             slot = Slot(name, path, self.owner, "worktree", branch)
         else:
             shutil.copytree(self.config.paths.root, path,
