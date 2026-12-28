@@ -10,12 +10,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from autoresearch import attempts, cli, external, owned
+from autoresearch import attempts, cli, evaluator, external, holdout, owned
 from autoresearch.budget import iteration_budget
 from autoresearch.bundles import pack
 from autoresearch.config import DomainConfig
 from autoresearch.driver.brain import Reply, ScriptedBrain
 from autoresearch.driver.loop import Coordinator, Iteration
+from autoresearch.errors import SchemaError
 from autoresearch.lanes import Lanes
 from autoresearch.runs import RunRecord, validate_output_path
 from autoresearch.workspaces import Pool
@@ -35,8 +36,16 @@ NEWLY_OWNED = [
     "state/usage.jsonl",
     "state/challenge/snapshot.json",
     "bin/score",                           # [commands]
-    "bin/probe-target",                    # the goal's target source
-    "bin/brain.py",                        # [brain]
+    "bin/argparse.py",                     # imported by a script beside it
+    "jobs/nightly",                        # [commands], behind an interpreter
+    "jobs/target.py",                      # the goal's target source
+    "jobs/reply.py",                       # [brain], behind an interpreter
+    "sealed/answers.json",                 # [holdout] files
+    "docs/log/Hypothesis Queue.md",        # a view the next render overwrites
+    "docs/log/Hypothesis Graph.md",
+    "domains/a/domain.toml",               # a member domain, and its record
+    "domains/a/state/entries/Q1.yaml",
+    "domains/broken/state/entries/Q1.yaml",
     "toytools.py",                         # [plugins], and a package in its place
     "toytools/__init__.py",
 ]
@@ -46,17 +55,41 @@ VERIFIED = {"reread": True, "claims_checked": ["the result"]}
 
 @pytest.fixture
 def wide(sandbox):
-    """The toy domain with a lane over everything, a goal file elsewhere, a
-    brain command and a plugin."""
+    """The toy domain with a lane over everything, a goal file elsewhere, two
+    members of which one does not parse, a plugin, and commands naming scripts
+    nobody has written yet: a file that exists is never replaced, so the missing
+    ones are what a worker could supply."""
     root = sandbox.paths.root
-    (root / "goal.yaml").rename(root / "docs/objective.yaml")
-    (root / "bin/brain.py").write_text("print('{}')\n")
+    goal = (root / "goal.yaml").read_text()
+    (root / "goal.yaml").unlink()
+    (root / "docs/objective.yaml").write_text(
+        goal.replace("source: bin/probe-target", "source: python jobs/target.py"))
+    (root / "lib").mkdir()
+    (root / "lib/weights.json").write_text("{}")
+    for member, body in (("a", (root / "domain.toml").read_text()), ("broken", "[[[")):
+        (root / "domains" / member).mkdir(parents=True)
+        (root / "domains" / member / "domain.toml").write_text(body)
     (root / "toytools.py").write_text("def register_cli(subparsers, config): pass\n")
     toml = root / "domain.toml"
     text = toml.read_text().replace('goal = "goal.yaml"', 'goal = "docs/objective.yaml"')
     text = text.replace(f'findings = "{sandbox.lanes.findings_pattern}"', 'findings = ".*"')
-    toml.write_text('plugins = ["toytools"]\n' + text
-                    + '\n[brain]\ndefault = ["python", "bin/brain.py"]\n')
+    text = text.replace('[commands]\n', (
+        '[commands]\nnightly = "env python -u jobs/nightly --out data/new"\n'
+        'holdout = "bin/score"\n'))
+    toml.write_text('plugins = ["toytools"]\n' + text + """
+[brain]
+default = [".venv/bin/python", "jobs/reply.py", "{role}"]
+
+[evaluator]
+files = ["bin/measure", "lib/weights.json"]
+kits = ["cairo"]
+
+[holdout]
+files = ["sealed/answers.json"]
+
+[domains]
+members = ["domains/*"]
+""")
     config = DomainConfig.load(root)
     assert config.lanes.findings_pattern == ".*"
     return config
@@ -187,9 +220,97 @@ def test_every_route_asks_the_shared_set(wide, tmp_path, monkeypatch, route):
     assert not (wide.paths.root / "data/artifacts/marker").exists()
 
 
+def test_the_set_is_the_whole_record_and_everything_that_scores(wide):
+    """Named one by one, so a part that leaves the set is noticed. A worker that
+    edits the evaluator or a kit loses its slot before anything is retained, so
+    no route above can show that an import or a relocation may not either."""
+    root, held = wide.paths.root, set(owned.paths(wide))
+    assert {root / name for name in (
+        "domain.toml", "docs/objective.yaml", ".git", ".ar", ".ar/workspaces",
+        ".ar/receipts", ".ar/holdout", "state/entries", "state/claims",
+        "state/iterations", "state/promotions", "state/attempts", "state/.cache",
+        "state/.locks", "state/usage.jsonl", "state/challenge", "data/runs",
+        "bin", "bin/measure", "bin/cairokit.py", "lib/weights.json",
+        "sealed/answers.json", "inbox/INDEX.md", "toytools", "toytools.py",
+    )} <= held
+    assert {root / name for name in (*evaluator.files(wide), *holdout.files(wide))} <= held
+
+
+@pytest.mark.parametrize("name", ["lib/weights.json", "bin/cairokit.py"])
+def test_an_import_never_lands_on_what_scores_a_run(wide, store, tmp_path, name):
+    assert "overlaps coordinator state" in _evidence_import(wide, store, tmp_path, name)
+
+
+@pytest.mark.parametrize("command,scripts", [
+    ("bin/measure", ["bin/measure"]),
+    ("python bin/new.py", ["bin/new.py"]),
+    ("python -u bin/new", ["bin/new"]),
+    ("env python bin/new", ["bin/new"]),
+    ("uv run python bin/new", ["bin/new"]),
+    (".venv/bin/python bin/new", [".venv/bin/python", "bin/new"]),
+    ("python new.py", ["new.py"]),
+    ("bin/measure --out data/runs", ["bin/measure"]),            # exists
+    ("bin/measure --out data/new", ["bin/measure"]),             # does not
+    ("bin/measure data/new", ["bin/measure"]),
+    ("python -m pkg --out data/new", []),
+    ("bin/measure data/new/ . .. ../x /abs/x.py", ["bin/measure"]),
+    ("bin/measure " + "x/" * 3000 + "y.py", ["bin/measure"]),    # too long to look up
+    ("bin/measure a\0b.py", ["bin/measure"]),
+])
+def test_a_command_names_its_script_and_no_directory(sandbox, command, scripts):
+    assert owned._scripts(sandbox.paths.root, command.split()) == scripts
+
+
+@pytest.mark.parametrize("script,evidence", [
+    ("data/gen.py", "data/artifacts/x"), ("inbox/gen.py", "inbox/x.md"),
+    ("docs/gen.py", "docs/notes.md"), ("tables/ref.json", "tables/x"),
+    ("gen.py", "other.md")])
+def test_a_script_kept_among_evidence_does_not_close_the_directory(
+        sandbox, script, evidence):
+    root = sandbox.paths.root
+    (root / script).parent.mkdir(exist_ok=True)
+    (root / script).write_text("{}")
+    sandbox.commands["gen"] = f"python {script}"
+    held = owned.paths(sandbox)
+    assert root / script in held
+    assert validate_output_path(root, evidence, Lanes(".*"), held)
+
+
+def test_the_set_is_built_from_any_config_that_loads(sandbox):
+    """`ar validate` names these mistakes. A harvest must not die of them, nor
+    drop the rest of the set."""
+    root = sandbox.paths.root
+    toml = root / "domain.toml"
+    text = toml.read_text()
+    toml.write_text(text.replace('"bin/score"', "3").replace(
+        '"bin/measure"', f'"{"x/" * 3000}y"').replace(
+        'view   = "docs/log/Harness Debt.md"', "view = 3"))
+    held = owned.paths(DomainConfig.load(root))
+    assert {root / "state/entries", root / "bin/probe-target"} <= set(held)
+    with pytest.raises(SchemaError, match="overlaps coordinator state"):
+        validate_output_path(root, "state/entries/Q1.yaml", Lanes(".*"), held)
+
+
+def test_a_member_the_disk_will_not_open_is_still_owned(wide, monkeypatch):
+    def refused(*args, **kwargs):
+        raise PermissionError("no")
+    monkeypatch.setattr(owned.members, "_expand", refused)
+    assert wide.paths.root / "domains/a" in owned.paths(wide)
+
+
+def test_a_member_still_retains_its_own_evidence(wide):
+    """What the umbrella may not write, the member itself may."""
+    (wide.paths.root / "domains/a/goal.yaml").write_text(
+        (wide.paths.root / "docs/objective.yaml").read_text())
+    member = DomainConfig.load(wide.paths.root / "domains/a")
+    assert validate_output_path(member.paths.root, "inbox/result.md",
+                                member.lanes, owned.paths(member))
+
+
 @pytest.mark.parametrize("name", [
     "inbox/result.md", "data/artifacts/dump.jsonl", "docs/notes.md",
-    "state/mined-notes.txt", "bin/other", "toytools.md"])
+    "docs/log/notes.md", "state/mined-notes.txt", "jobs/other", "data/new/x",
+    "domains/notes.md", "toytools.md"])
 def test_evidence_still_lands_everywhere_else(wide, name):
     assert validate_output_path(wide.paths.root, name, Lanes(".*"), owned.paths(wide))
 

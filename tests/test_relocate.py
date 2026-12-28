@@ -147,6 +147,14 @@ def test_relocation_never_lands_on_what_the_coordinator_owns(
     assert "overlaps coordinator state" in said
 
 
+@pytest.mark.parametrize("dest", ["docs/log/Harness Debt.md", "docs/log/HARNESS debt.md"])
+def test_relocation_never_lands_on_a_generated_view(corpus, store, capsys, dest):
+    """The re-render that ends the verb wrote the view over the evidence it had
+    just moved there: 128 KiB gone, exit 0, inside the stock lane."""
+    said = _refused(corpus, store, capsys, "inbox/q24-swarm.json", "--to", dest)
+    assert "overlaps coordinator state" in said
+
+
 def test_relocation_asks_the_shared_set(corpus, store, capsys, monkeypatch):
     from autoresearch import owned
     monkeypatch.setattr(owned, "paths", lambda config: (
