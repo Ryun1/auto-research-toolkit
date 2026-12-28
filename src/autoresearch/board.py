@@ -45,7 +45,7 @@ def snapshot(config, *, target=None, target_error=None, epoch=None) -> dict:
             f"no epoch {label!r}; this ledger has "
             f"{', '.join(e.label for e in listed) or 'none'} (see `ar epochs`)")
     chosen = picked[0].rows if picked else []
-    best, excluded = runs_mod.frontier(store, chosen, config.goal)
+    best, excluded = runs_mod.frontier(store, chosen, config.goal, entries)
     doc = build(config, entries, all_runs, target,
                 (best[0], best[1].entry or best[1].id) if best else None,
                 skipped, best_metrics=best[1].metrics if best else None,
@@ -64,7 +64,7 @@ def snapshot(config, *, target=None, target_error=None, epoch=None) -> dict:
     for other in listed:
         if not other.rows or (picked and other is picked[0]):
             continue
-        top, _ = runs_mod.frontier(store, other.rows, config.goal)
+        top, _ = runs_mod.frontier(store, other.rows, config.goal, entries)
         doc["other_epochs"].append({
             **describe_epoch(other),
             "best": ({"objective": top[0], "entry": top[1].entry,

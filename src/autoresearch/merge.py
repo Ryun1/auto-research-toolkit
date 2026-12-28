@@ -37,9 +37,11 @@ MARKER_START = "<" * 7
 MARKER_MIDDLE = "=" * 7
 MARKER_END = ">" * 7
 
+_YAML_SUFFIXES = (".yaml", ".yml")
+
 #: The lanes whose files are committed state rather than evidence. A duplicate
 #: key in a JSON corpus is a data quirk; in an entry record it is a lost field.
-_STATE_SUFFIXES = (".yaml", ".yml", ".md")
+_STATE_SUFFIXES = (*_YAML_SUFFIXES, ".md")
 
 
 class DuplicateKey(yaml.YAMLError):
@@ -51,6 +53,8 @@ class DuplicateKey(yaml.YAMLError):
 #: store-reading verb on a domain of a thousand entries.
 _SafeBase = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
+_STR_TAG = yaml.resolver.BaseResolver.DEFAULT_SCALAR_TAG
+
 
 class _StrictLoader(_SafeBase):
     """SafeLoader that refuses a repeated mapping key instead of picking one."""
@@ -59,9 +63,15 @@ class _StrictLoader(_SafeBase):
 def _no_duplicates(loader, node, deep=False):
     seen = set()
     for key_node, _ in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if not isinstance(key, collections.abc.Hashable):
-            continue
+        if key_node.tag == _STR_TAG and isinstance(key_node, yaml.ScalarNode):
+            # A string key constructs to its own text, and nearly every key in
+            # a record is one, so it is not worth a constructor call each. Any
+            # other key is still asked what it constructs to.
+            key = key_node.value
+        else:
+            key = loader.construct_object(key_node, deep=deep)
+            if not isinstance(key, collections.abc.Hashable):
+                continue
         if key in seen:
             raise DuplicateKey(
                 f"duplicate key {key!r} at line {key_node.start_mark.line + 1}")
@@ -80,6 +90,8 @@ def marker_lines(text: str) -> list[int]:
     All three are required, in order. A lone angle run is prose -- a memo may
     legitimately quote a diff -- and must not close a domain's validation.
     """
+    if not (MARKER_START in text and MARKER_MIDDLE in text and MARKER_END in text):
+        return []
     lines = text.splitlines()
     starts = [i for i, line in enumerate(lines, 1) if line.startswith(MARKER_START)]
     middles = [i for i, line in enumerate(lines, 1) if line.startswith(MARKER_MIDDLE)]
@@ -94,22 +106,28 @@ def marker_lines(text: str) -> list[int]:
 
 
 def file_problem(path: pathlib.Path, remedy: str,
-                root: pathlib.Path | None = None) -> str | None:
+                 root: pathlib.Path | None = None,
+                 parsed: dict | None = None) -> str | None:
     """The one-line problem for one file, or None when it is clean.
 
     A file can carry both residues; they are reported together, because both
     come from the same unfinished merge and one report is one thing to fix.
+
+    `parsed`, when given, receives `path -> (text, document)` for a YAML file
+    that parsed, so `Store.read_all` need not parse the same text again.
     """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     try:
-        checked_load(path, text, remedy, root)
+        document = checked_load(path, text, remedy, root)
     except Residue as exc:
         return str(exc)
     except yaml.YAMLError:
-        pass
+        return None
+    if parsed is not None and path.suffix in _YAML_SUFFIXES:
+        parsed[path] = (text, document)
     return None
 
 
@@ -136,7 +154,7 @@ def checked_load(path: pathlib.Path, text: str, remedy: str,
             f"unresolved merge conflict markers at line(s) {where} "
             f"({len(marks)} block(s))")
     data = None
-    if not reasons and path.suffix in (".yaml", ".yml"):
+    if not reasons and path.suffix in _YAML_SUFFIXES:
         # Only when the file is at least parseable: a marker-bearing file is
         # not YAML at all, and its problem is the markers, already reported.
         try:
@@ -193,8 +211,10 @@ def _scan_targets(config, in_merge: bool) -> list[tuple[pathlib.Path, str]]:
     ]
 
 
-def residue_problems(config) -> list[str]:
-    """Every committed-state file that carries an unfinished merge."""
+def residue_problems(config, parsed: dict | None = None) -> list[str]:
+    """Every committed-state file that carries an unfinished merge.
+
+    `parsed` collects the documents this pass built, as `file_problem` says."""
     root = pathlib.Path(config.paths.root)
     problems = []
     for base, remedy in _scan_targets(config, merge_in_progress(root)):
@@ -206,7 +226,7 @@ def residue_problems(config) -> list[str]:
         else:
             continue
         for path in candidates:
-            problem = file_problem(path, remedy, root)
+            problem = file_problem(path, remedy, root, parsed)
             if problem:
                 problems.append(problem)
     return problems

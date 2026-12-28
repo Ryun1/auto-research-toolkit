@@ -502,14 +502,14 @@ def test_all_skips_an_entry_removed_between_stat_and_read(store, monkeypatch):
     make_entry(store, "Q1")
     make_entry(store, "Q2")
     entries_mod._ENTRY_CACHE.clear()
-    real_read_text = pathlib.Path.read_text
+    real_read_bytes = pathlib.Path.read_bytes
 
     def vanish_on_read(self, *a, **kw):
         if self.name == "Q1.yaml":
             self.unlink()
-        return real_read_text(self, *a, **kw)
+        return real_read_bytes(self, *a, **kw)
 
-    monkeypatch.setattr(pathlib.Path, "read_text", vanish_on_read)
+    monkeypatch.setattr(pathlib.Path, "read_bytes", vanish_on_read)
     assert [e.id for e in store.all()] == ["Q2"]
 
 

@@ -1613,7 +1613,7 @@ class Coordinator:
         entries = self.store.all()
         phase.read = len(entries)
         problems = list(self.config.check())
-        problems += [f"duplicate id {d}" for d in self.store.duplicates()]
+        problems += [f"duplicate id {d}" for d in self.store.duplicates(entries)]
         problems += render.check_views(self.config, entries)
         found, skill_problems = skills_mod.read_all(self.config)
         problems += skill_problems
