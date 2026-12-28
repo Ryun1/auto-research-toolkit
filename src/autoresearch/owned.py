@@ -3,7 +3,8 @@
 The findings lane says where evidence may land, and a domain draws it as wide
 as it likes: one real lane covers all of `state/`. These paths stay the
 coordinator's whatever the lane says, because each one decides what runs, what
-a row is worth, or who approved it, or is rewritten by the next render.
+a row is worth or who approved it, is read by agents as instructions, or is
+rewritten by the next render.
 
 The set was three hand-kept tuples -- the loop's, `ar external complete`'s and
 the evidence import's -- and they drifted: one protected the attempts, none the
@@ -11,8 +12,8 @@ domain's own config or the releases a person signs with `ar promote`. It is
 kept once, here, and every route that writes a file somebody else named asks
 for it.
 
-Not covered: `.claude/`, `.github/`, the distilled skills, and a module planted
-where a plugin's own imports would find it first.
+Not covered: `.claude/`, `.github/`, and a module planted where a plugin's own
+imports would find it first.
 """
 from __future__ import annotations
 
@@ -40,7 +41,9 @@ def paths(config) -> tuple[pathlib.Path, ...]:
     record = (p.entries, p.claims, p.runs, p.iterations,
               *(root / view for view in render.view_paths(config)
                 if isinstance(view, str)))
+    evidence = (p.memos, root / "data/artifacts")
     code = [root / name for name in _code(config)]
+    skills = root / config.skills.dir
     # Once each: a kit, a command and the evaluator often name one script, and
     # every file of an import is compared with the whole set.
     return tuple(dict.fromkeys((
@@ -59,7 +62,10 @@ def paths(config) -> tuple[pathlib.Path, ...]:
         root / ".ar", p.workspaces, p.receipts, p.holdout,
         # What scores the next worker (#36), what no slot may hold (#38), and
         # the rest of the domain's code the core runs.
-        *code, *_code_dirs(code, root, (*record, p.memos, root / "data/artifacts")),
+        *code, *_code_dirs(code, root, (*record, *evidence)),
+        # Agents load a skill as instructions, and `skills.write` is what
+        # checks one against the record. `dir = "."` would close the inbox.
+        *(() if _holds(skills, evidence) else (skills,)),
         # A member is a domain of its own, with a record of its own.
         *_members(config))))
 
@@ -124,6 +130,10 @@ def _scripts(root, argv) -> list[str]:
     return out
 
 
+def _holds(folder, paths) -> bool:
+    return any(path.is_relative_to(folder) for path in paths)
+
+
 def _code_dirs(code, root, evidence) -> list[pathlib.Path]:
     """The directory of each script that exists. Python looks beside a script
     for what it imports, so `bin/argparse.py` runs inside `bin/measure` in
@@ -134,7 +144,7 @@ def _code_dirs(code, root, evidence) -> list[pathlib.Path]:
     out = []
     for path in code:
         folder = path.parent
-        if folder == root or any(e.is_relative_to(folder) for e in evidence):
+        if folder == root or _holds(folder, evidence):
             continue
         try:
             with path.open("rb") as stream:

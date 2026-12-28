@@ -767,7 +767,9 @@ anything.
 regex matches `docs/` and not `guides/`, so distilling into `guides/` would put
 a scaffolding-lane file on every branch that also carries findings, and a mixed
 branch is refused (H51). A distilled skill is derived from findings and
-publishes with them; hand-written guides stay where they are.
+publishes with them; hand-written guides stay where they are. Being inside the
+lane does not open it to evidence: agents load a skill as instructions, so a
+worker's output, an `ar evidence import` or an `ar relocate` into it is refused.
 
 ## Filing defects upstream: the field-to-core loop
 

@@ -43,6 +43,7 @@ NEWLY_OWNED = [
     "sealed/answers.json",                 # [holdout] files
     "docs/log/Hypothesis Queue.md",        # a view the next render overwrites
     "docs/log/Hypothesis Graph.md",
+    "docs/skills/a-skill/SKILL.md",        # agents load it as instructions
     "domains/a/domain.toml",               # a member domain, and its record
     "domains/a/state/entries/Q1.yaml",
     "domains/broken/state/entries/Q1.yaml",
@@ -232,6 +233,7 @@ def test_the_set_is_the_whole_record_and_everything_that_scores(wide):
         "state/.locks", "state/usage.jsonl", "state/challenge", "data/runs",
         "bin", "bin/measure", "bin/cairokit.py", "lib/weights.json",
         "sealed/answers.json", "inbox/INDEX.md", "toytools", "toytools.py",
+        "docs/skills",
     )} <= held
     assert {root / name for name in (*evaluator.files(wide), *holdout.files(wide))} <= held
 
@@ -239,6 +241,38 @@ def test_the_set_is_the_whole_record_and_everything_that_scores(wide):
 @pytest.mark.parametrize("name", ["lib/weights.json", "bin/cairokit.py"])
 def test_an_import_never_lands_on_what_scores_a_run(wide, store, tmp_path, name):
     assert "overlaps coordinator state" in _evidence_import(wide, store, tmp_path, name)
+
+
+def test_the_skills_directory_is_owned_wherever_it_is_configured(sandbox):
+    """Absent, moved, or so wide that owning it would close the inbox."""
+    root = sandbox.paths.root
+    for folder, is_owned in (("docs/skills", True), ("learned/skills", True),
+                             (".", False), ("inbox", False)):
+        sandbox.skills.dir = folder
+        held = owned.paths(sandbox)
+        assert (root / folder in held) is is_owned
+        assert validate_output_path(root, "inbox/result.md", Lanes(".*"), held)
+
+
+def test_the_librarian_and_a_person_still_write_skills(sandbox, store):
+    """The distil phase and `ar skill distil` write through `skills.write`, which
+    checks the skill against the record; a person edits the file. None of them
+    is a file somebody else named."""
+    from conftest import close
+    close(sandbox, store, make_entry(store, "Q1"))
+    data = {"write": [{"name": "a-skill", "cites": ["Q1"],
+                        "description": "Use when a claim about Q1 might apply.",
+                        "body": "# One claim\n\nIt held [Q1].\n"}]}
+    brain = ScriptedBrain({"librarian": lambda brief: data})
+    phase = Coordinator(sandbox, brain).distil(
+        Iteration(n=1), iteration_budget(sandbox), force=True)
+    path = sandbox.paths.root / "docs/skills/a-skill/SKILL.md"
+    assert path.is_file(), phase.detail
+    path.write_text(path.read_text().replace("It held", "It still held"))
+    ar = ["--domain", str(sandbox.paths.root), "--session", "s", "skill"]
+    assert cli.main([*ar, "check"]) == 0
+    assert cli.main([*ar, "link"]) == 0
+    assert (sandbox.paths.root / ".claude/skills/a-skill/SKILL.md").is_file()
 
 
 @pytest.mark.parametrize("command,scripts", [
