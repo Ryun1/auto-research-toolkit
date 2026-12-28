@@ -22,6 +22,7 @@ about `time.time` is not a patch of it.
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import re
 import subprocess
@@ -53,7 +54,14 @@ class Hunk:
     text: str
 
     def __str__(self) -> str:
-        return f"{self.kind}  {self.path}:{self.line}  {self.text.strip()[:100]}"
+        return (f"{self.kind}  {_visible(self.path)}:{self.line}  "
+                f"{_visible(self.text.strip()[:100])}")
+
+
+def _visible(text: str) -> str:
+    """Unprintable characters escaped, so a listed hunk is one visible line:
+    a lone `\\r` or an escape sequence would hide the code it flags."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
 def _imported(lines) -> set[str]:
@@ -85,14 +93,17 @@ def scan(config, diff: str, prefix: str = "") -> list[Hunk]:
     files: dict[str, list[tuple[int, str]]] = {}
     path, line_no = None, 0
     old_left = new_left = 0          # lines still owed to the current hunk
-    for raw in diff.splitlines():
+    # Git ends a line with "\n" and nothing else: `splitlines` also breaks on
+    # `\r`, `\x0c`, `\u2028`..., and the pieces of one added line then read as
+    # hunk headers that swallow the next file (starks H13).
+    for raw in diff.split("\n"):
         if old_left > 0 or new_left > 0:
             # Inside a hunk its header's counts decide what a line is, so an
             # added line that reads `++ path` (`+++ path` in the diff) is
             # content, never a file header that steers the rest.
             if raw.startswith("+"):
                 if path is not None:
-                    files[path].append((line_no, raw[1:]))
+                    files[path].append((line_no, raw[1:].removesuffix("\r")))
                 line_no += 1
                 new_left -= 1
             elif raw.startswith("-"):
@@ -152,16 +163,32 @@ _DIFF = ["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color",
 
 
 def _run_git(root, *args):
+    """Git's output as UTF-8 whatever the locale, no newline translation. A
+    diff holds whatever bytes the files do, and a byte that does not decode
+    is kept as a surrogate so a listed name can be handed back to git
+    (starks H13)."""
     try:
-        return subprocess.run(["git", *args], cwd=root, capture_output=True,
-                              text=True)
+        proc = subprocess.run(["git", *args], cwd=root, capture_output=True)
     except OSError:              # no git on PATH: there is no diff to read
         return None
+    proc.stdout = proc.stdout.decode("utf-8", "surrogateescape")
+    return proc
 
 
 def _git(root, *args) -> str | None:
     proc = _run_git(root, *args)
     return proc.stdout if proc is not None and proc.returncode == 0 else None
+
+
+def _path(text: str) -> str:
+    """A path git printed, as the OS wants it back: the same bytes."""
+    return os.fsdecode(text.encode("utf-8", "surrogateescape"))
+
+
+def _printable(text: str) -> str:
+    """Git's output with each undecodable byte as U+FFFD: a lone surrogate
+    can be neither printed nor written to the record."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 def diff_of(tree, base="HEAD") -> str | None:
@@ -171,18 +198,21 @@ def diff_of(tree, base="HEAD") -> str | None:
     if top is None:
         return None
     # From the toplevel, tracked and untracked paths are both repo-relative.
-    tree = top.strip()
+    tree = _path(top.strip())
     tracked = _git(tree, *_DIFF, base)
     if tracked is None:
         return None
     parts = [tracked]
-    for name in (_git(tree, "-c", "core.quotePath=false", "ls-files", "--others",
-                      "--exclude-standard") or "").splitlines():
+    for name in (_git(tree, "ls-files", "--others", "--exclude-standard", "-z")
+                 or "").split("\0")[:-1]:
         # --no-index exits 1 whenever the files differ, which here is always.
-        proc = _run_git(tree, *_DIFF, "--no-index", "/dev/null", name)
+        # `--` or a name starting `-` is an option git obeys: `--output=x`
+        # writes a file.
+        proc = _run_git(tree, *_DIFF, "--no-index", "--", "/dev/null",
+                        _path(name))
         if proc is not None:
             parts.append(proc.stdout)
-    return "\n".join(parts)
+    return _printable("\n".join(parts))
 
 
 def base_of(tree) -> str | None:
@@ -198,7 +228,7 @@ def scan_tree(config, tree, base="HEAD") -> list[Hunk] | None:
     # Read from the domain root, not `tree`: a worker slot is a worktree of
     # the same repo, so the domain sits at the same prefix inside it.
     prefix = (_git(config.paths.root, "rev-parse", "--show-prefix") or "").strip()
-    return scan(config, diff, prefix)
+    return scan(config, diff, _printable(prefix))
 
 
 def event_detail(hunks) -> str:
