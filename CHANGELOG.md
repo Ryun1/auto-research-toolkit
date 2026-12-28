@@ -5,6 +5,26 @@ v0.2.0 and v0.8.0 onward are git tags (`git tag`); v0.3.0 to v0.7.1 exist
 only as their `Release:` commits, named beside each heading. What a domain
 must change to take a release is in [docs/MIGRATION.md](docs/MIGRATION.md).
 
+## v0.14.1 — 2026-12-28
+
+Four field fixes. No record field changed, so a 0.14.0 core reads everything
+this one writes.
+
+- `ar measure` says why a script failed: the `status` and `notes` of the row
+  it printed, or the end of its stdout, then stderr. Output that is not UTF-8
+  no longer costs the row or the reason (starks H14, #70).
+- `ar validate` no longer fails rows of a superseded epoch for lacking a
+  metric the goal declared since. Rows of the current epoch are checked as
+  before (#71).
+- `ar entry amend --append-note` adds a paragraph stamped with the date and
+  the session under the hypothesis, and never replaces text (starks H16, #72).
+- `ar close` no longer crashes on an untracked file that is not UTF-8. The
+  tamper scan lists each hunk under its own file whatever bytes the diff
+  holds, scans untracked names that start with `-`, and shows unprintable
+  characters escaped (starks H13, #73).
+- The wedged-backend test waits for the killed grandchild to be reaped, so it
+  no longer fails now and then in CI.
+
 ## v0.14.0 — 2026-11-02
 
 Member domains (one checkout running several goals), a read-only web view of
