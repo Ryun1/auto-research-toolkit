@@ -53,6 +53,7 @@ from .. import budget as budget_mod
 from .. import challenge as challenge_mod
 from .. import defects as defects_mod
 from .. import entries as entries_mod
+from .. import epochs as epochs_mod
 from .. import hardware as hw
 from .. import rank as rank_mod
 from .. import runs as runs_mod
@@ -65,6 +66,10 @@ from ..holdout import files as holdout_files
 from ..target_store import TargetStore
 from ..workspaces import Pool
 from .brain import Role, cost_value
+
+#: How often one stop decision is read before an epoch that keeps moving, or
+#: that cannot be read, leaves it without a target.
+STOP_READS = 3
 
 
 def _iso() -> str:
@@ -130,6 +135,9 @@ class Iteration:
     stop: str = "running"
     stop_detail: str = ""
     objective: float | None = None
+    #: the target the stop decision used, once there is one; what orient read
+    #: before it stays in the orient phase's detail, and `stop_detail` names
+    #: both when they differ
     target: float | None = None
     cost_usd: float | None = 0.0
     #: "iteration" for a full pass of the loop; "out-of-band" for a single phase
@@ -240,6 +248,8 @@ class Coordinator:
         self.store = Store(config.paths.entries)
         self.claims = Claims(self.store, config, session)
         self.probe_target = probe_target
+        #: the epoch orient resolved its target in, None when it was unreadable
+        self._oriented_epoch = None
         #: the challenge block for the briefs that route on it; loaded from
         #: the cache in orient, never fetched here
         self._challenge = None
@@ -290,17 +300,19 @@ class Coordinator:
                 detail.append(f"target probe failed: {exc}")
             return None
 
-    def _best(self):
-        """`(objective, record)` for the best measurement on disk, or None.
+    def _best(self, rows=None):
+        """`(objective, record)` for the best measurement on disk, or None;
+        `rows` are the epoch's, when the caller already read them.
 
         Scaffold rows are the frontier's business here too: a loop that stopped
         on a wiring check's number would record a win nobody earned, on the one
         screen the record exists to keep honest (sig.golf H4)."""
         best, _excluded = runs_mod.frontier(
-            self.store, self._epoch_rows(), self.config.goal)
+            self.store, self._epoch_rows() if rows is None else rows,
+            self.config.goal)
         return best
 
-    def _holdout(self, best, target):
+    def _holdout(self, best, target, epoch):
         """`(reason, passed)` from the holdout (#38), consulted only when a
         win is on the table: the best meets the target, or the domain opted
         into a check at every promotion. Cached per config and epoch, so a
@@ -314,14 +326,102 @@ class Coordinator:
             met = False
         if not (met or self.config.holdout.on_promotion):
             return None, False
-        return holdout.stop_reason(self.config, best, target, session=self.session)
+        return holdout.stop_reason(self.config, best, target,
+                                   session=self.session, epoch=epoch)
 
-    def _epoch_rows(self):
-        """The current epoch's rows (#40): a row measured by a superseded
-        evaluator or benchmark is a number from another instrument."""
-        from .. import epochs as epochs_mod
+    def _epoch_rows(self, epoch=None):
+        """The current epoch's rows (#40), or `epoch`'s: a row measured by a
+        superseded evaluator or benchmark is a number from another instrument."""
         return epochs_mod.current_rows(
-            self.config, runs_mod.read_all(self.config.paths.runs))
+            self.config, runs_mod.read_all(self.config.paths.runs), current=epoch)
+
+    def _epoch_now(self):
+        """The epoch at this moment, past the minute's memo, or None when it
+        cannot be read.
+
+        A target that is probed moves with the benchmark, so no last known
+        revision stands in for one that cannot be read. A fixed number belongs
+        to no epoch, and keeps the fallback every other read has (#46)."""
+        key = epochs_mod.known_key(self.config, fresh=True)
+        if key is None and (self.probe_target is None
+                            or self.config.goal.target.source is None):
+            key = self._last_known_epoch()
+        return key
+
+    def _last_known_epoch(self):
+        try:
+            return epochs_mod.current_key(self.config)
+        except Exception:            # the command is domain input
+            return None
+
+    def _stop_target(self, it, epoch):
+        """`(target, note)` for a decision taken in `epoch`.
+
+        Resolved again, not carried over from orient: a target that moved since
+        is the one to beat. `refresh_seconds` still says when the probe runs.
+        When it fails, orient's reading stands only in the epoch it was taken
+        in: against another epoch's rows it is the false goal-met."""
+        failed = []
+        target = self._target(failed)
+        if not failed or self.probe_target is None:
+            return target, ""
+        if it.target is None:
+            return None, failed[0]
+        if epoch == self._oriented_epoch:
+            return it.target, (f"{failed[0]}; the epoch has not moved, so "
+                               f"orient's target {it.target} stands")
+        return None, (f"{failed[0]}; orient's target {it.target} was not read in "
+                      "this epoch, so there is no target and no goal-met")
+
+    def _decide(self, it):
+        """`(best, target, decision, note)`: whether the campaign ends, read
+        from one epoch.
+
+        The best, the confirming rows, the holdout verdict and the target are
+        separate reads, and a probe or a holdout run can take minutes. So the
+        epoch is read before and after them, and when it moved all of them are
+        read again. One that will not hold still, or cannot be read, leaves no
+        target: a win is never declared on it, and `note` says why. The budget
+        and yield exits need no epoch and are decided either way."""
+        exits = {"verdicts_per_iteration": [i.confirmed for i in self.history
+                                            if i.kind == "iteration"] + [it.confirmed],
+                 "budgets": [self.domain_budget]}
+        for _ in range(STOP_READS):
+            epoch = after = self._epoch_now()
+            if epoch is None:
+                continue
+            rows = self._epoch_rows(epoch)
+            best = self._best(rows)
+            target, note = self._stop_target(it, epoch)
+            holdout_reason, holdout_passed = self._holdout(best, target, epoch)
+            decision = budget_mod.should_stop(
+                self.config,
+                measurements=best[1].metrics if best else None,
+                target=target,
+                unmet_required_gates=self._unmet_required_gates(best),
+                # A passing holdout is the strongest second measurement there is:
+                # data the search never saw (#38).
+                independent_confirmation=holdout_passed
+                or budget_mod.independent_confirmation(
+                    self.config.goal, best, runs_mod.confirmation_rows(
+                        self.store, rows, self.config.goal), target),
+                holdout=holdout_reason,
+                **exits)
+            after = self._epoch_now()
+            if after == epoch:
+                break
+        else:
+            last = self._last_known_epoch()
+            best = self._best(self._epoch_rows(last)) if last else None
+            target = None
+            note = ("the measurement epoch "
+                    + ("cannot be read" if after is None
+                       else "moved every time the decision was read")
+                    + ", so there is no target and no goal-met")
+            decision = budget_mod.should_stop(self.config, **exits)
+        if not note and target != it.target:
+            note = f"target {target} at the stop decision, {it.target} at orient"
+        return best, target, decision, note
 
     def _unmet_required_gates(self, best) -> tuple[str, ...]:
         """Required gate names the best run's owning entry has not passed.
@@ -634,6 +734,9 @@ class Coordinator:
         phase = it.phase("orient")
         start = time.time()
         entries = self.store.all()
+        # Read before the target: a benchmark that moves in between leaves the
+        # target under the older epoch, where a later one will not trust it.
+        self._oriented_epoch = epochs_mod.known_key(self.config)
         it.target = self._target(phase.detail)
         best = self._best()
         it.objective = best[0] if best else None
@@ -1804,22 +1907,7 @@ class Coordinator:
             pool.release_all()
 
         self._charge_seconds(budget)
-        best = self._best()
-        holdout_reason, holdout_passed = self._holdout(best, it.target)
-        decision = budget_mod.should_stop(
-            self.config,
-            measurements=best[1].metrics if best else None,
-            target=it.target,
-            verdicts_per_iteration=[i.confirmed for i in self.history
-                                    if i.kind == "iteration"] + [it.confirmed],
-            budgets=[self.domain_budget],
-            unmet_required_gates=self._unmet_required_gates(best),
-            # A passing holdout is the strongest second measurement there is:
-            # data the search never saw (#38).
-            independent_confirmation=holdout_passed or budget_mod.independent_confirmation(
-                self.config.goal, best, runs_mod.confirmation_rows(
-                    self.store, self._epoch_rows(), self.config.goal), it.target),
-            holdout=holdout_reason)
+        best, it.target, decision, note = self._decide(it)
         outstanding = [e for e, v in it.verdicts.items() if v == "assigned"]
         if self.config.dispatch == "native" and outstanding:
             # The work this iteration dispatched is happening in native
@@ -1830,7 +1918,8 @@ class Coordinator:
                 "native-handoff",
                 detail=f"{len(outstanding)} assignment(s) outstanding: "
                        "settle with `ar external complete`, then run `ar loop` again")
-        it.stop, it.stop_detail = decision.reason, decision.detail
+        it.stop = decision.reason
+        it.stop_detail = "; ".join(filter(None, (decision.detail, note)))
         it.objective = best[0] if best else None
         it.finished = _iso()
         self.history.append(it)
