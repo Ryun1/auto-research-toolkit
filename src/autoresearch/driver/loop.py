@@ -37,6 +37,7 @@ is the distinction H98 found missing everywhere.
 from __future__ import annotations
 
 import concurrent.futures as futures
+import contextlib
 import dataclasses
 import datetime as dt
 import json
@@ -70,6 +71,10 @@ from .brain import Role, cost_value
 #: How often one stop decision is read before an epoch that keeps moving, or
 #: that cannot be read, leaves it without a target.
 STOP_READS = 3
+
+#: What a record says between the end of its work and the end of its decision,
+#: and for good when the process ended there.
+UNDECIDED = "the stop decision was not reached: it is still being read, or was interrupted"
 
 
 def _iso() -> str:
@@ -135,7 +140,7 @@ class Iteration:
     stop: str = "running"
     stop_detail: str = ""
     objective: float | None = None
-    #: the target the stop decision used, once there is one; what orient read
+    #: the target the stop decision used, once it is taken; what orient read
     #: before it stays in the orient phase's detail, and `stop_detail` names
     #: both when they differ
     target: float | None = None
@@ -316,9 +321,10 @@ class Coordinator:
         """`(reason, passed)` from the holdout (#38), consulted only when a
         win is on the table: the best meets the target, or the domain opted
         into a check at every promotion. Cached per config and epoch, so a
-        win held across iterations costs one consultation."""
+        win held across iterations costs one consultation. Never without a
+        target: nothing passes against none, so the peek would only be spent."""
         from .. import holdout
-        if not holdout.declared(self.config) or best is None:
+        if not holdout.declared(self.config) or best is None or target is None:
             return None, False
         try:
             met = self.config.goal.is_met(best[1].metrics, target)
@@ -359,12 +365,22 @@ class Coordinator:
 
         Resolved again, not carried over from orient: a target that moved since
         is the one to beat. `refresh_seconds` still says when the probe runs.
-        When it fails, orient's reading stands only in the epoch it was taken
-        in: against another epoch's rows it is the false goal-met."""
+        When it fails, the newest reading known for this epoch stands -- a
+        board may have stored one since orient -- and orient's own is the last
+        resort, only in the epoch it was taken in. An older number than the
+        newest known, or another epoch's, is the false goal-met."""
         failed = []
         target = self._target(failed)
         if not failed or self.probe_target is None:
             return target, ""
+        try:
+            known = self.config.goal.target.last_known(TargetStore(self.config))
+        except Exception:            # the probe's script is domain input
+            known = None
+        if known is not None:
+            at = dt.datetime.fromtimestamp(known.at, dt.UTC).isoformat(timespec="seconds")
+            return known.value, (f"{failed[0]}; the newest reading of this epoch "
+                                 f"stands: {known.value}, read {at}")
         if it.target is None:
             return None, failed[0]
         if epoch == self._oriented_epoch:
@@ -382,7 +398,11 @@ class Coordinator:
         epoch is read before and after them, and when it moved all of them are
         read again. One that will not hold still, or cannot be read, leaves no
         target: a win is never declared on it, and `note` says why. The budget
-        and yield exits need no epoch and are decided either way."""
+        and yield exits need no epoch and are decided either way.
+
+        Two limits are accepted. An epoch that moves away and back between the
+        two reads is not seen. And each time it is read again, a win on the
+        table may spend another of the holdout's `max_consults`."""
         exits = {"verdicts_per_iteration": [i.confirmed for i in self.history
                                             if i.kind == "iteration"] + [it.confirmed],
                  "budgets": [self.domain_budget]}
@@ -419,7 +439,8 @@ class Coordinator:
                        else "moved every time the decision was read")
                     + ", so there is no target and no goal-met")
             decision = budget_mod.should_stop(self.config, **exits)
-        if not note and target != it.target:
+        # By their text, because a NaN differs from itself.
+        if not note and str(target) != str(it.target):
             note = f"target {target} at the stop decision, {it.target} at orient"
         return best, target, decision, note
 
@@ -1860,7 +1881,7 @@ class Coordinator:
         # Before any phase runs, not after: a collision discovered at record
         # time has already spent the fanout, and the cheapest moment to refuse
         # is the one where nothing has been claimed yet.
-        record = self.config.paths.iterations / f"{n:04d}.json"
+        record = self._record_path(n)
         if record.exists():
             raise AutoresearchError(
                 f"iteration {n} is already recorded at {record}. Overwriting it "
@@ -1907,26 +1928,77 @@ class Coordinator:
             pool.release_all()
 
         self._charge_seconds(budget)
-        best, it.target, decision, note = self._decide(it)
-        outstanding = [e for e, v in it.verdicts.items() if v == "assigned"]
-        if self.config.dispatch == "native" and outstanding:
-            # The work this iteration dispatched is happening in native
-            # agents outside this process. Looping now would re-rank a queue
-            # whose claims are still held; the honest stop names the handoff
-            # and the verb that resumes it.
-            decision = budget_mod.StopDecision(
-                "native-handoff",
-                detail=f"{len(outstanding)} assignment(s) outstanding: "
-                       "settle with `ar external complete`, then run `ar loop` again")
-        it.stop = decision.reason
-        it.stop_detail = "; ".join(filter(None, (decision.detail, note)))
-        it.objective = best[0] if best else None
-        it.finished = _iso()
-        self.history.append(it)
+        # Recorded before the decision, not after. The decision runs the
+        # domain's probe, revision and holdout commands, any of which can hang
+        # until a person interrupts it, and the verdicts, the spend and the run
+        # ids of finished work are in no other place.
+        it.stop_detail, it.finished = UNDECIDED, _iso()
         self._record(it)
+        self._conclude(it)
+        self.history.append(it)
         return it
 
+    def _conclude(self, it: Iteration) -> None:
+        """Decide, and put the decision on the record already written.
+
+        `ar external complete` and `cancel` fold a settlement into that same
+        record, under the claims lock, and one can land while the decision is
+        read. So with assignments outstanding the record is updated under that
+        lock, and what it holds by then stands. A settlement that landed also
+        changes what was decided on -- the yield, and the rows it harvested --
+        so the decision is taken again; each settlement can cause that once."""
+        while True:
+            best, target, decision, note = self._decide(it)
+            outstanding = [e for e, v in it.verdicts.items() if v == "assigned"]
+            with self._settlement_lock() if outstanding else contextlib.nullcontext():
+                if outstanding:
+                    settled = self._read_record(it).get("verdicts") or {}
+                    if settled != it.verdicts:
+                        it.verdicts = settled
+                        continue
+                if self.config.dispatch == "native" and outstanding:
+                    # The work this iteration dispatched is happening in native
+                    # agents outside this process. Looping now would re-rank a
+                    # queue whose claims are still held; the honest stop names
+                    # the handoff and the verb that resumes it.
+                    decision = budget_mod.StopDecision(
+                        "native-handoff",
+                        detail=f"{len(outstanding)} assignment(s) outstanding: "
+                               "settle with `ar external complete`, then run `ar loop` again")
+                it.stop, it.target = decision.reason, target
+                it.stop_detail = "; ".join(filter(None, (decision.detail, note)))
+                it.objective = best[0] if best else None
+                it.finished = _iso()
+                self._write_record(it.n, {
+                    **self._read_record(it),
+                    **{name: getattr(it, name) for name in (
+                        "stop", "stop_detail", "target", "objective", "finished")}})
+                return
+
+    def _settlement_lock(self):
+        """The claims lock, waited for until it could be stolen: a completion
+        may hold it through a long harvest, and giving up would raise out of an
+        iteration whose work is done."""
+        lock = self.claims._lock()
+        lock.timeout = max(lock.timeout, lock.stale_after + 1)
+        return lock
+
+    def _record_path(self, n: int) -> pathlib.Path:
+        return self.config.paths.iterations / f"{n:04d}.json"
+
+    def _read_record(self, it: Iteration) -> dict:
+        """The record on disk; the iteration itself when that cannot be read,
+        as it was before there was anything to read."""
+        try:
+            data = json.loads(self._record_path(it.n).read_text())
+        except (OSError, ValueError):
+            data = None
+        return data if isinstance(data, dict) else dataclasses.asdict(it)
+
     def _record(self, it: Iteration) -> None:
+        self._write_record(it.n, dataclasses.asdict(it))
+
+    def _write_record(self, n: int, data: dict) -> None:
         """Write one iteration record, atomically.
 
         `read_history` refuses an unreadable record rather than skipping it, so
@@ -1935,9 +2007,9 @@ class Coordinator:
         window open on the crash this directory exists to survive, so the
         record is built beside its name and moved onto it in one step.
         """
-        path = self.config.paths.iterations / f"{it.n:04d}.json"
+        path = self._record_path(n)
         path.parent.mkdir(parents=True, exist_ok=True)
-        body = json.dumps(dataclasses.asdict(it), indent=2, default=str)
+        body = json.dumps(data, indent=2, default=str)
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         try:
             tmp.write_text(body)

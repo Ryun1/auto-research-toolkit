@@ -4,16 +4,25 @@ benchmark or a public record that moved in between set new rows against an old
 target. A false goal-met ends a paid campaign, and a missed one pays for
 another iteration, so both directions are pinned here, through `run_iteration`.
 """
+import dataclasses
 import json
+import pathlib
+import signal
+import subprocess
+import sys
+import time
 
 import pytest
 
-from autoresearch import cli, epochs, evaluator
+from autoresearch import board, budget, cli, epochs, evaluator, external, holdout, render
 from autoresearch.budget import BUDGET, MET, RUNNING
 from autoresearch.config import DomainConfig
 from autoresearch.driver.brain import Role, ScriptedBrain
-from autoresearch.driver.loop import Coordinator, read_history
+from autoresearch.driver.loop import UNDECIDED, Coordinator, read_history
+from autoresearch.entries import Store
 from autoresearch.runs import RunRecord, append
+from autoresearch.target_store import TargetStore
+from conftest import make_entry
 from test_stop_gates import IDLE
 
 
@@ -62,6 +71,16 @@ def _iterate(config, during=lambda: None, probe=True):
     assert (recorded["stop"], recorded["target"]) == (it.stop, it.target)
     assert read_history(config.paths.iterations)[0].stop_detail == it.stop_detail
     return it
+
+
+def _with_holdout(root, body, table=""):
+    _script(root, "bin/holdout", body + """
+echo '{"schema": "ar-run-1", "id": "h", "session": "holdout", "status": "ok",\
+ "metrics": {"ops": 1.0, "peak": 1.0}, "provenance": {"host": "h"}}'""")
+    toml = root / "domain.toml"
+    toml.write_text(toml.read_text().replace(
+        "[commands]\n", '[commands]\nholdout = "bin/holdout"\n') + table)
+    return DomainConfig.load(root)
 
 
 def _oriented(it):
@@ -138,6 +157,89 @@ def test_a_failed_probe_in_a_new_epoch_leaves_no_target(root):
     assert "target probe failed" in it.stop_detail and "100.0" in it.stop_detail
 
 
+def _age(root, config, seconds):
+    """Make every reading taken so far that much older."""
+    target, path = config.goal.target, root / ".ar/target.json"
+    target._held = dataclasses.replace(target._held, at=target._held.at - seconds)
+    target._given = {key: dataclasses.replace(r, at=r.at - seconds)
+                     for key, r in target._given.items()}
+    stored = json.loads(path.read_text())
+    path.write_text(json.dumps({**stored, "at": stored["at"] - seconds}))
+
+
+def test_a_failed_probe_falls_back_to_the_newest_stored_reading(root):
+    """`ar board` read 7 an hour after orient read 100. Orient's is the older
+    number, however old the board's is by now."""
+    config = DomainConfig.load(root)
+    _row(config, 50.0)
+
+    def during():
+        _age(root, config, 7200)
+        (root / "answer").write_text("7\n")
+        assert cli._probe_target(DomainConfig.load(root)) == 7.0
+        _age(root, config, 3600)
+        (root / "answer").unlink()
+    it = _iterate(config, during)
+    assert it.stop == RUNNING and it.target == 7.0
+    assert "target probe failed" in it.stop_detail and "stands: 7.0" in it.stop_detail
+
+
+def test_a_reading_of_another_epoch_is_no_fallback(root):
+    """The stored reading is v2's; the benchmark went back to v1, orient's."""
+    config = DomainConfig.load(root)
+    _row(config, 50.0)
+
+    def during():
+        (root / "rev").write_text("v2\n")
+        (root / "answer").write_text("7\n")
+        epochs._REVISIONS.clear()
+        assert cli._probe_target(DomainConfig.load(root)) == 7.0
+        (root / "rev").write_text("v1\n")
+        (root / "answer").unlink()
+        config.goal.target.refresh_seconds = 0.0
+    it = _iterate(config, during)
+    assert it.stop == MET and it.target == 100.0
+
+
+def test_a_retried_decision_keeps_the_reading_its_first_attempt_took(root, monkeypatch):
+    """The probe answers 7 once, the epoch check after it fails, and the probe
+    fails the second time. Nothing could be stored, as in a read-only `.ar/`."""
+    monkeypatch.setattr(TargetStore, "save", lambda self, reading: None)
+    config = DomainConfig.load(root)
+    config.goal.target.refresh_seconds = 0.0
+    _row(config, 50.0)
+
+    def during():
+        _script(root, "bin/probe-target",
+                "echo x >> pn\n[ $(wc -l < pn) -gt 1 ] && exit 1\necho 7")
+        _script(root, "bin/revision",
+                "if [ -f pn ] && [ ! -f once ]; then touch once; exit 1; fi\ncat rev")
+    it = _iterate(config, during)
+    assert it.stop == RUNNING and it.target == 7.0
+
+
+def test_without_a_target_the_holdout_is_not_consulted(root):
+    """Nothing passes against no target, so an `on_promotion` peek would only
+    use up `max_consults` and file a failure."""
+    config = _with_holdout(root, ":", "\n[holdout]\non_promotion = true\nmax_consults = 1\n")
+
+    def during():
+        (root / "rev").write_text("v2\n")
+        (root / "answer").unlink()
+        _row(config, 50.0, "v2")
+    it = _iterate(config, during)
+    assert it.stop == RUNNING and it.target is None and it.objective == 50.0
+    assert holdout.consults(config) == 0
+
+
+def test_a_target_that_is_not_a_number_has_not_moved(root):
+    (root / "answer").write_text("nan\n")
+    config = DomainConfig.load(root)
+    it = Coordinator(config, ScriptedBrain(IDLE),
+                     probe_target=cli._make_probe(config)).run_iteration(1)
+    assert it.stop == RUNNING and it.stop_detail == ""
+
+
 def test_an_epoch_that_cannot_be_read_is_no_goal_met(root):
     """Every other read falls back to the last known revision (#46); a win is
     not declared on one."""
@@ -194,28 +296,29 @@ def test_an_epoch_that_never_holds_still_gives_no_goal_met(root):
     assert "epoch moved" in it.stop_detail
 
 
-def test_the_confirming_row_is_of_the_same_epoch_as_the_best(root):
+def test_the_confirming_row_is_of_the_same_epoch_as_the_best(root, monkeypatch):
+    """v1's best, confirmed by v2's only row, when the benchmark moves after
+    the best is read and before the confirming rows are."""
     config = DomainConfig.load(root)
     config.goal.confirm_independently = True
     _row(config, 50.0, "v1", "old", session="a", entry="Q1")
+    _row(config, 60.0, "v2", "new", session="b", entry="Q2")
+    gates = Coordinator._unmet_required_gates
 
-    def during():
+    def moved(self, best):
         (root / "rev").write_text("v2\n")
-        _row(config, 60.0, "v2", "new", session="b", entry="Q2")
-    it = _iterate(config, during)
-    assert it.stop == RUNNING and "independent confirmation" in it.stop_detail
+        epochs._REVISIONS.clear()
+        return gates(self, best)
+    monkeypatch.setattr(Coordinator, "_unmet_required_gates", moved)
+    it = _iterate(config)
+    assert it.stop == RUNNING and it.objective == 60.0
+    assert "independent confirmation" in it.stop_detail
 
 
 def test_a_holdout_run_the_benchmark_moved_under_is_no_win(root):
     """Its verdict belongs to the epoch it began in: filed under the new one,
     it would pass a config nobody checked there."""
-    _script(root, "bin/holdout", """echo v2 > rev
-echo '{"schema": "ar-run-1", "id": "h", "session": "holdout", "status": "ok",\
- "metrics": {"ops": 1.0, "peak": 1.0}, "provenance": {"host": "h"}}'""")
-    toml = root / "domain.toml"
-    toml.write_text(toml.read_text().replace(
-        "[commands]\n", '[commands]\nholdout = "bin/holdout"\n'))
-    config = DomainConfig.load(root)
+    config = _with_holdout(root, "echo v2 > rev")
     _row(config, 50.0)
     it = _iterate(config)
     assert it.stop == RUNNING and it.objective is None
@@ -246,3 +349,137 @@ def test_a_loop_without_a_probe_records_no_target_and_says_nothing_new(root):
     _row(config, 50.0)
     it = _iterate(config, probe=False)
     assert (it.stop, it.stop_detail, it.target) == (RUNNING, "", None)
+
+
+# -- the record is written before the decision -----------------------------------
+
+INTERRUPTED = """
+import signal, sys
+sys.path.insert(0, sys.argv[1])
+signal.signal(signal.SIGINT, signal.default_int_handler)  # a background shell ignores it
+from autoresearch import cli
+from autoresearch.config import DomainConfig
+from autoresearch.driver.brain import Reply, ScriptedBrain
+from autoresearch.driver.loop import Coordinator
+from test_stop_gates import IDLE
+
+class Paid(ScriptedBrain):
+    def ask(self, role, brief, **kwargs):
+        reply = super().ask(role, brief, **kwargs)
+        return Reply(role, reply.data, cost_usd=0.5)
+
+config = DomainConfig.load(sys.argv[2])
+config.goal.target.refresh_seconds = 0.0
+Coordinator(config, Paid(IDLE), probe_target=cli._make_probe(config)).run_iteration(1)
+"""
+
+
+def test_an_interrupted_final_probe_does_not_lose_the_iteration(root):
+    """The probe has no timeout. A person stops one that hangs, and the spend
+    of the finished work is rebuilt from this record and nothing else."""
+    _script(root, "bin/probe-target",
+            "[ -f asked ] && { touch hanging; exec sleep 60; }\ntouch asked\necho 100")
+    process = subprocess.Popen(
+        [sys.executable, "-c", INTERRUPTED, str(pathlib.Path(__file__).parent), str(root)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 90
+        while not (root / "hanging").exists():
+            assert process.poll() is None, process.communicate()[1]
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        process.send_signal(signal.SIGINT)
+        _, err = process.communicate(timeout=30)
+    finally:
+        process.kill()
+    assert "KeyboardInterrupt" in err
+
+    record = json.loads((root / "state/iterations/0001.json").read_text())
+    assert (record["stop"], record["stop_detail"]) == (RUNNING, UNDECIDED)
+    assert record["finished"] and record["cost_usd"] > 0
+    # Every reader takes it, and the next loop goes on from it.
+    config = DomainConfig.load(root)
+    assert budget.recorded_usage(config)["money"] == record["cost_usd"]
+    assert UNDECIDED in render.board_document(board.snapshot(config, target=100.0))
+    loop = Coordinator(config, ScriptedBrain(IDLE))
+    assert loop.domain_budget["money"].spent == record["cost_usd"]
+    assert [it.n for it in loop.run(1)] == [2]
+    assert budget.recorded_usage(config)["money"] == record["cost_usd"]
+
+
+def test_an_error_in_the_decision_does_not_lose_the_iteration(root, monkeypatch):
+    config = DomainConfig.load(root)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the decision broke")
+    monkeypatch.setattr(budget, "should_stop", broken)
+    with pytest.raises(RuntimeError, match="decision broke"):
+        _iterate(config)
+    [it] = read_history(config.paths.iterations)
+    assert (it.n, it.stop, it.stop_detail) == (1, RUNNING, UNDECIDED)
+
+
+# -- a settlement lands while the decision is read -------------------------------
+
+def _native(root, during_decision, entries=("Q1",)):
+    """One native iteration; `during_decision(config, attempt_ids)` runs inside
+    the final probe, when the record has been written once."""
+    config = DomainConfig.load(root)
+    config.dispatch = "native"
+    config.goal.target.refresh_seconds = 0.0
+    for entry in entries:
+        make_entry(Store(config.paths.entries), entry)
+    path = config.paths.iterations / "0001.json"
+    asked = []
+
+    def probe(_command):
+        asked.append(1)
+        if len(asked) == 2:
+            during_decision(config, json.loads(path.read_text())["attempt_ids"])
+        return 100.0
+    it = Coordinator(config, ScriptedBrain(IDLE), probe_target=probe).run_iteration(1)
+    record = json.loads(path.read_text())
+    assert (record["verdicts"], record["stop"], record["stop_detail"]) \
+        == (it.verdicts, it.stop, it.stop_detail)
+    return it
+
+
+def _cancel(config, identity):
+    external.cancel(config, identity, "coordinator", "abandoned", confirm_inactive=True)
+
+
+def test_a_handoff_settled_during_the_decision_is_not_put_back(root):
+    it = _native(root, lambda config, ids: _cancel(config, ids[0]))
+    assert it.verdicts == {"Q1": "cancelled"}
+    assert it.stop == RUNNING and "outstanding" not in it.stop_detail
+
+
+def test_one_of_two_settled_during_the_decision_leaves_one_outstanding(root):
+    it = _native(root, lambda config, ids: _cancel(config, ids[0]), ("Q1", "Q2"))
+    assert sorted(it.verdicts.values()) == ["assigned", "cancelled"]
+    assert it.stop == "native-handoff" and it.stop_detail.startswith("1 assignment(s)")
+
+
+def test_a_settlement_counts_in_the_yield_the_decision_reads(root):
+    """Half a confirmed entry an iteration is the floor. On the verdicts from
+    before the settlement this iteration yields nothing and the loop stops."""
+    def confirm(config, ids):
+        config.goal.yield_floor.confirmed_per_iteration = 0.5
+        config.goal.yield_floor.over_iterations = 1
+        with external.attempts.claims(config, "coordinator")._lock():
+            external._fold_back_verdict(config, ids[0], "Q1", "confirmed")
+    it = _native(root, confirm)
+    assert it.verdicts == {"Q1": "confirmed"} and it.stop == RUNNING
+
+
+def test_a_native_handoff_records_a_target_that_moved(root):
+    config = DomainConfig.load(root)
+    config.dispatch = "native"
+    make_entry(Store(config.paths.entries), "Q1")
+
+    def during():
+        (root / "rev").write_text("v2\n")
+        (root / "answer").write_text("7\n")
+    it = _iterate(config, during)
+    assert it.stop == "native-handoff" and it.target == 7.0
+    assert it.stop_detail.startswith("1 assignment(s)") and "100.0 at orient" in it.stop_detail

@@ -13,7 +13,8 @@ metrics on data the search never saw, plus any private ones. Core:
 
 * consults it only when a win is on the table -- the stop decision, the
   independent confirmation, and an explicit `ar holdout check` (and, with
-  `on_promotion`, whenever the frontier has a best) -- never from a read verb;
+  `on_promotion`, whenever the frontier has a best and the target is known)
+  -- never from a read verb;
 * keeps the rows and verdicts in coordinator state (`.ar/holdout/`), which no
   slot receives, and strips the holdout files out of every slot;
 * shows only pass/fail and the consultation count -- no brief, board line or

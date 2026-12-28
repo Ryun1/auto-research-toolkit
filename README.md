@@ -169,7 +169,7 @@ holdout = "holdout/bin"        # reads $AR_HOLDOUT_ROW, emits one ar-run-1 row
 files = ["holdout/data"]       # stripped from every slot, with the script
 max_consults = 5               # per epoch: every peek leaks a little
 pass_when = "objective <= search * 1.02"   # default: goal.is_met on the row
-on_promotion = false           # true: also consult whenever there is a best
+on_promotion = false           # true: also consult whenever there is a best and a target
 ```
 
 Core consults it only when a win is on the table: at the loop's stop

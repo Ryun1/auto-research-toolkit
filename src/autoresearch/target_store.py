@@ -10,7 +10,10 @@ every reader that may use it goes through `Target.resolve`. The target decides
 when a campaign stops, so this file is never trusted further than the
 declaration allows: a reading counts only under the key it was taken with and
 inside `refresh_seconds`, and anything unreadable is no cache, not an error. A
-probe that fails still refuses; it never falls back to the value here.
+probe that fails still refuses; it never falls back to the value here. The one
+exception is the loop's stop decision (`Target.last_known`), which would
+otherwise use what orient read, an older number still: there the age of the
+value here does not disqualify it, and its key does.
 """
 from __future__ import annotations
 

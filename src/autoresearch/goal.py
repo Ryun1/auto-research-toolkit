@@ -74,6 +74,9 @@ class Target:
     moving: bool = False
     refresh_seconds: float = 3600.0
     _held: Reading | None = dataclasses.field(default=None, repr=False)
+    #: the newest reading `resolve` gave under each key, from the probe or the
+    #: store. `resolve` never serves it: it is what `last_known` answers from.
+    _given: dict = dataclasses.field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         if (self.value is None) == (self.source is None):
@@ -102,7 +105,9 @@ class Target:
         if fresh:
             # The newer of the two, so a long-running loop or `ar ui` follows
             # a probe the board made after its own.
-            return max(fresh, key=lambda r: r.at).value
+            newest = max(fresh, key=lambda r: r.at)
+            self._given[key] = newest
+            return newest.value
         if probe is None:
             raise GoalError(
                 f"target source {self.source!r} needs a probe and none was given")
@@ -110,10 +115,20 @@ class Target:
         if key is not None and math.isfinite(value):
             # Key and time are from before the probe ran: a script edited or a
             # frontier moved meanwhile makes the reading stale, never fresher.
-            self._held = Reading(key, value, now)
+            self._held = self._given[key] = Reading(key, value, now)
             if store is not None:
                 store.save(self._held)
         return value
+
+    def last_known(self, store) -> Reading | None:
+        """The newest reading of any age under the key that holds now, for the
+        loop's stop decision when its probe has just failed. The only
+        alternative there is what orient read, which is older still. Every
+        other reader asks `resolve`, which refuses instead."""
+        key, now = store.key(self.source), time.time()
+        known = [r for r in (self._given.get(key), store.load())
+                 if r is not None and r.key == key and r.at <= now]
+        return max(known, key=lambda r: r.at, default=None)
 
 
 @dataclass
