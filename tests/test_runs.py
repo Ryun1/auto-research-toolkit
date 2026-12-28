@@ -1,4 +1,5 @@
 import json
+import os
 import pathlib
 
 import pytest
@@ -185,6 +186,69 @@ def test_skipped_count_is_recomputed_for_a_changed_file(tmp_path):
     path.write_text(path.read_text() + "[3]\n")  # one more foreign row
     rows, skipped = read_with_skipped(tmp_path)
     assert ([r.id for r in rows], skipped) == (["valid"], 2)
+
+
+def count_parses(monkeypatch):
+    from autoresearch import runs as runs_mod
+    parsed = []
+    real = runs_mod._read_runs_file
+
+    def counting(path, strict):
+        parsed.append(path)
+        return real(path, strict)
+
+    monkeypatch.setattr(runs_mod, "_read_runs_file", counting)
+    return parsed
+
+
+def test_reading_one_ledger_does_not_evict_another(tmp_path, monkeypatch):
+    """A read pruned every cache key outside its own directory and mode, so
+    alternating readers re-parsed everything on every call."""
+    for ledger in ("a", "b"):
+        for n in range(3):
+            append(tmp_path / ledger / f"s{n}.jsonl", record(id=f"{ledger}{n}"))
+    parsed = count_parses(monkeypatch)
+    for _ in range(3):
+        for ledger in ("a", "b"):
+            for strict in (False, True):
+                rows = read_all(tmp_path / ledger, strict=strict)
+                assert [r.id for r in rows] == [f"{ledger}{n}" for n in range(3)]
+    assert len(parsed) == 12        # 3 files, 2 directories, 2 modes, once each
+
+
+@pytest.mark.parametrize("gone", ["file", "directory", "directory behind a symlink",
+                                  "symlinked file"])
+def test_a_deleted_run_file_leaves_no_ghost_rows(tmp_path, gone):
+    real = tmp_path / "runs"
+    real.mkdir()
+    ledger = real
+    if gone == "directory behind a symlink":
+        ledger = tmp_path / "link"
+        ledger.symlink_to(real, target_is_directory=True)
+    path = real / "s1.jsonl"
+    if gone == "symlinked file":
+        append(tmp_path / "elsewhere.jsonl", record(id="r1"))
+        path.symlink_to(tmp_path / "elsewhere.jsonl")
+    else:
+        append(path, record(id="r1"))
+    assert [r.id for r in read_all(ledger)] == ["r1"]
+    stat, body = path.stat(), path.read_bytes()
+
+    path.unlink()
+    if gone.startswith("directory"):
+        real.rmdir()
+    assert read_all(ledger) == []
+
+    # The same name, size and mtime again: only a pruned cache reads it.
+    real.mkdir(exist_ok=True)
+    target = tmp_path / "elsewhere.jsonl" if gone == "symlinked file" else path
+    target.unlink(missing_ok=True)
+    target.write_bytes(body.replace(b'"r1"', b'"r2"'))
+    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    if gone == "symlinked file":
+        path.symlink_to(target)
+    assert path.stat().st_size == stat.st_size
+    assert [r.id for r in read_all(ledger)] == ["r2"]
 
 
 def test_snapshot_reuses_the_digest_of_unchanged_files(tmp_path, monkeypatch):

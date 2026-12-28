@@ -546,19 +546,20 @@ def _file_signature(path: pathlib.Path) -> tuple[int, int]:
     return (stat.st_size, stat.st_mtime_ns)
 
 
-#: Per-file read cache, keyed by `(resolved path, strict)`:
+#: Per-file read cache: `(resolved directory, strict)` -> `resolved file path` ->
 #: `((size, mtime_ns), records, skipped)`. `read_all` runs 3-5 times per
 #: coordinator iteration, and re-parsing every JSONL each time dominated large
 #: corpora. The signature is re-stat'ed per file on every call, so an append --
 #: the only write rows ever get, one writer per session file (H100, H129) --
-#: or any other change re-parses the whole file on the next read. `strict` is
-#: part of the key: a file whose foreign rows were skipped under the default
+#: or any other change re-parses the whole file on the next read. A read replaces
+#: its own directory's table and no other, so readers of two directories do not
+#: evict each other. `strict` is part of the key: a file whose foreign rows were skipped under the default
 #: reader must not satisfy a strict reader that has to raise on them. Parsed
 #: errors are never cached -- a malformed line raises on every call until the
 #: row is fixed. The cached records are handed out as-is: rows are read-only
 #: evidence, and every writer in this codebase goes through `append`, never
 #: through a record read back from disk.
-_RUNS_CACHE: dict[tuple[str, bool], tuple[tuple[int, int], list, int]] = {}
+_RUNS_CACHE: dict[tuple[str, bool], dict[str, tuple[tuple[int, int], list, int]]] = {}
 
 
 def _read_runs_file(path: pathlib.Path, strict: bool) -> tuple[list, int]:
@@ -599,26 +600,26 @@ def read_with_skipped(directory, strict: bool = False) -> tuple[list, int]:
     """`(records, skipped)`. The count is never dropped on the floor: a reader
     that says "12 rows" when it saw 9,455 is the ambiguity H81/H96 are about."""
     directory = pathlib.Path(directory)
+    scope = (str(directory.resolve()), strict)
     if not directory.exists():
+        _RUNS_CACHE.pop(scope, None)
         return [], 0
     out, skipped = [], 0
-    live = {(str(p.resolve()), strict) for p in directory.glob("*.jsonl")}
+    paths = [(str(p.resolve()), p) for p in sorted(directory.glob("*.jsonl"))]
     # Prune deleted files so a same-signature recreation cannot resurrect
-    # ghost rows: the signature describes bytes, not existence.
-    for stale in [k for k in list(_RUNS_CACHE) if k not in live]:
-        _RUNS_CACHE.pop(stale, None)      # `ar ui` reads from several threads
-    for path in sorted(directory.glob("*.jsonl")):
-        key = (str(path.resolve()), strict)
+    # ghost rows: the signature describes bytes, not existence. The table is
+    # found by the directory that listed a file, not by where the file resolves,
+    # so a symlinked run file is pruned with the rest. `ar ui` reads from several
+    # threads: build a new table by lookup, never iterate a shared one.
+    known = _RUNS_CACHE.get(scope, {})
+    _RUNS_CACHE[scope] = files = {key: known[key] for key, _ in paths if key in known}
+    for key, path in paths:
         sig = _file_signature(path)
-        cached = _RUNS_CACHE.get(key)
-        if cached is not None and cached[0] == sig:
-            out.extend(cached[1])
-            skipped += cached[2]
-            continue
-        records, file_skipped = _read_runs_file(path, strict)
-        _RUNS_CACHE[key] = (sig, records, file_skipped)
-        out.extend(records)
-        skipped += file_skipped
+        cached = files.get(key)
+        if cached is None or cached[0] != sig:
+            cached = files[key] = (sig, *_read_runs_file(path, strict))
+        out.extend(cached[1])
+        skipped += cached[2]
     return out, skipped
 
 
