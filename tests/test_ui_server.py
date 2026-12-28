@@ -95,6 +95,25 @@ def test_no_endpoint_writes_anything(served, store):
     assert _tree(sandbox.paths.root) == before
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_no_endpoint_writes_the_parse_cache(served, store, cached):
+    """An entry no parse is cached for is what makes any other verb write
+    `state/.cache/`; the page reads what is there and leaves it as it was."""
+    from autoresearch import entries
+    sandbox, server = served
+    if cached:
+        entries._ENTRY_CACHE.clear()
+        store.all()
+    make_entry(store, "Q2")
+    assert (sandbox.paths.entries.parent / ".cache").exists() is cached
+    time.sleep(0.4)                       # let the watcher settle the setup
+    before = _tree(sandbox.paths.root)
+    for path in _api_paths(server):
+        entries._ENTRY_CACHE.clear()      # nothing answered from memory
+        assert _get(server, path)[0] == 200, path
+    assert _tree(sandbox.paths.root) == before
+
+
 def test_writes_traversal_and_foreign_hosts_are_refused(served):
     _, server = served
     assert _get(server, "/api/board", method="POST")[0] == 405

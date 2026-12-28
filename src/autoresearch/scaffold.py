@@ -707,6 +707,10 @@ state/claims/
 # committed one buys a stall until it goes stale.
 state/.locks/
 
+# state/.cache/ holds the parse of each entry file, so the next process need not
+# repeat it. It is not listed here because it carries its own .gitignore: a
+# domain scaffolded before it existed must not start committing it.
+
 # .ar/ holds the workspace pool: markers recording absolute paths that exist on
 # one machine only. The coordinator destroys its own slots in a `finally`;
 # retained evidence is recovered through `autoresearch workspace inspect NAME`

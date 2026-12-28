@@ -44,6 +44,14 @@ _YAML_SUFFIXES = (".yaml", ".yml")
 _STATE_SUFFIXES = (*_YAML_SUFFIXES, ".md")
 
 
+#: The version of the parse itself: which texts `checked_load` refuses, and
+#: what document it returns for the rest. It names the on-disk parse cache
+#: (`parsecache.py`), which would go on answering by the old rules. Bump it
+#: with any change to `_no_duplicates`, `marker_lines`, `_StrictLoader` or
+#: `checked_load` that changes either answer for any text.
+PARSE_FORMAT = 1
+
+
 class DuplicateKey(yaml.YAMLError):
     """A mapping key appears twice in one YAML document."""
 

@@ -16,7 +16,9 @@ def _entries(config, entries):
     A file that will not load is validate's problem already, so a warning pass
     does not stop on it (#32). The entries are shared: read, never changed."""
     from .entries import Store
-    return Store(config.paths.entries).read_all()[0] if entries is None else entries
+    if entries is None:
+        entries = Store(config.paths.entries, cache=None).read_all()[0]
+    return entries
 
 
 #: An inbox file past this size is almost certainly terminal evidence (a
