@@ -36,7 +36,6 @@ import json
 import pathlib
 import re
 import sys
-import urllib.request
 from dataclasses import asdict, dataclass, field, fields
 
 from .errors import AutoresearchError, ChallengeError
@@ -99,6 +98,8 @@ def _fetch(url: str, timeout: float) -> str:
     """One GET, with the timeout a network call owes a session: offline fails
     loudly in a minute rather than hanging an agent's probe (the same contract
     `upstream.TIMEOUT_SECONDS` states)."""
+    import urllib.request
+
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:

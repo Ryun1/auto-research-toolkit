@@ -35,7 +35,6 @@ import functools
 import hashlib
 import json
 import random
-import statistics
 from dataclasses import dataclass
 
 from .errors import AutoresearchError, GoalError
@@ -186,6 +185,8 @@ def _gain(goal, incumbent: float, candidate: float) -> float:
 
 def pooled_sigma(all_groups, noise) -> tuple[float | None, int]:
     """`(sigma, rows)` from every repeated config's spread about its median."""
+    import statistics
+
     residuals = []
     for group in all_groups:
         if len(group.values) < 2:
@@ -282,6 +283,8 @@ def _bootstrap_lower(seed_text, a, b, direction, resamples, alpha) -> float:
     """The `alpha` lower bound of the gain of `b` over `a`. Pure in its
     arguments, so memoised (#46): admission and its settle pass compare the
     same pairs again, and every frontier read repeats the whole pass."""
+    import statistics
+
     rng = random.Random(int(hashlib.sha256(seed_text.encode()).hexdigest()[:12], 16))
     sign = 1.0 if direction == "minimise" else -1.0
     diffs = sorted(sign * (statistics.fmean(rng.choices(a, k=len(a)))

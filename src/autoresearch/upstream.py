@@ -35,7 +35,6 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
-from importlib import metadata
 
 from .errors import AutoresearchError
 
@@ -138,6 +137,8 @@ def installed() -> Install:
     pip records a commit only for a `git+` install; a local directory install
     falls back to what setup.py stamped at build time, and an editable one to
     its checkout's live HEAD (#62)."""
+    from importlib import metadata
+
     try:
         dist = metadata.distribution("autoresearch")
     except metadata.PackageNotFoundError:
