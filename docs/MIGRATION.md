@@ -16,6 +16,24 @@ breaks without it), **behavioural** (it loads, but acts differently), or
 
 ---
 
+## 0.14.1
+
+Nothing is required.
+
+- **Behavioural: `ar validate` can go from failing to clean.** An `ok` row of
+  a superseded epoch that lacks a metric the goal declared since is no longer
+  a problem. A row of the current epoch still is, so a metric added to
+  `goal.yaml` without changing the evaluator fails as before.
+- **Behavioural: a failed `ar measure` reads differently.** The line is now
+  `measure failed (1) entry=X: <reason>`, with no space before the colon, and
+  the reason can come from the script's stdout. A script that matches the old
+  text needs the new one.
+- **Behavioural: a confirmed close can list hunks it used to miss**, in files
+  that are not UTF-8 or whose names start with `-`. The list still decides
+  nothing.
+- **Optional: `ar entry amend ID --append-note TEXT`** for dated premise
+  notes, in place of passing the whole text back through `--hypothesis`.
+
 ## 0.14.0
 
 - **Behavioural: only a commit that marks the holder keeps its claim alive.**
