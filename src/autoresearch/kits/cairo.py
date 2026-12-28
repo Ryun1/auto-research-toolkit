@@ -184,16 +184,17 @@ _STRAY = re.compile(r"diff --|--- |\+\+\+ |@@|GIT binary patch|Binary files |Fil
                     r"|(?:dis)?similarity index |index [0-9a-f]+[.,]")
 
 
-def _parse(patch: str) -> tuple[list[str], list[str]]:
-    """The paths a patch names and the lines it adds, read as `git apply`
-    reads them: by line feeds only, and by each hunk's own line counts, so a
-    removed `-- x` is not a header. Raises KitError on any header that is not
-    an addition or an edit of one text file under one name."""
+def _parse(patch: str) -> tuple[list[str], list[list[tuple[str, str]]]]:
+    """The paths a patch names and each hunk's new text, as (mark, line) pairs:
+    `+` a line it adds, ` ` one it keeps, `-` and no text one it removes. Read
+    as `git apply` reads them: by line feeds only, and by each hunk's own line
+    counts, so a removed `-- x` is not a header. Raises KitError on any header
+    that is not an addition or an edit of one text file under one name."""
     lines = patch.split("\n")
     if not lines[-1]:
         lines.pop()
     paths: list[str] = []
-    added: list[str] = []
+    hunks: list[list[tuple[str, str]]] = []
     at = 0
 
     def line() -> str:
@@ -245,6 +246,7 @@ def _parse(patch: str) -> tuple[list[str], list[str]]:
         paths += names
         while _HUNK.match(line()):
             left = [int(count or 1) for count in _HUNK.match(line()).groups()]
+            hunks.append([])
             at += 1
             while any(left):
                 mark = line()[:1]
@@ -254,18 +256,86 @@ def _parse(patch: str) -> tuple[list[str], list[str]]:
                 left[1] -= mark in ("", " ", "+")
                 if min(left) < 0:
                     refuse("a hunk that does not match its line counts")
-                if mark == "+":
-                    added.append(line()[1:])
+                if mark != "\\":
+                    hunks[-1].append((mark or " ", "" if mark == "-" else line()[1:]))
                 at += 1
             if line().startswith("\\ "):
                 at += 1
-    return list(dict.fromkeys(paths)), added
+    return list(dict.fromkeys(paths)), hunks
 
 
 def touched(patch: str) -> list[str]:
     """Every path the patch names, so every path it changes. Raises KitError
     where that cannot be said: a caller never compares a list missing one."""
     return _parse(patch)[0]
+
+
+# Cairo's tokens as far as finding an attribute needs them. A comment runs to the
+# line feed; a string of either quote may span lines.
+_TOKEN = re.compile(r"""//[^\n]*|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\w+|\S""", re.S)
+_CFG_TEST = ["#", "[", "cfg", "(", "test", ")", "]"]
+# What only a cfg says, of the words that can stand inside one.
+_IN_CFG = re.compile(r"\bcfg(?: \(|$)|\b(?:not|and|or) \(|\b(?:feature|target|gas) : ['\"]")
+
+
+def _other_cfg(hunk: list[tuple[str, str]]) -> str | None:
+    """Why a hunk makes or changes a cfg that is not `cfg(test)`, or None.
+
+    Cairo 2.18 has one such form, `#[cfg(...)]` with any whitespace and comments
+    between its tokens; `cfg_attr`, `cfg!` and a second attribute in the same
+    brackets do not compile."""
+    text = "".join(line + "\n" for _, line in hunk)
+    marks = "".join(mark * (len(line) + 1) for mark, line in hunk)
+
+    def tokens(at: int):
+        return (m for m in _TOKEN.finditer(text, at) if not m.group().startswith("//"))
+
+    def changed(at: int, end: int) -> bool:
+        return bool(marks[at:end].strip(" "))
+
+    def shown(at: int, end: int) -> str:
+        return " ".join(text[at:end].split())[:200]
+
+    for sign in re.finditer("#", text):
+        at = sign.start()
+        words: list[str] = []
+        for token in tokens(at):
+            words.append(token.group())
+            end = token.end()
+            # An attribute holds no second `#`. Stopping there also keeps a hunk
+            # full of them from being read to its end once for each.
+            if (words[:3] != _CFG_TEST[:len(words)][:3] or words[-1] == "]"
+                    or words[-1] == "#" and len(words) > 1):
+                break
+        else:
+            end = len(text)
+        if (words[:3] != _CFG_TEST[:len(words)][:3] or words == _CFG_TEST
+                or not changed(at, end)):
+            continue
+        # A hunk does not show whether it starts inside a string, so only a `//`
+        # with no quote before the `#` is sure to be a comment.
+        before = text[text.rfind("\n", 0, at) + 1:at]
+        if "//" not in before or re.search("['\"]", before):
+            return ("cfg other than cfg(test): " if len(words) > 2 else
+                    "an attribute the hunk cuts off may be a cfg: ") + shown(at, end)
+
+    # The hunk may start inside an attribute. Then its first tokens are all ones a
+    # cfg can hold, up to a `]` that an item follows or to the end of the hunk.
+    words = []
+    end = len(text)
+    rest = tokens(0)
+    for token in rest:
+        word = token.group()
+        if not re.match(r"""[\w'":,()]""", word):
+            item = next(rest, None)
+            if word != "]" or item and not re.match(r"[^\W\d]|#", item.group()):
+                return None
+            end = token.end()
+            break
+        words.append(word[0] if word[0] in "'\"" else word)
+    if _IN_CFG.search(" ".join(words)) and changed(0, end):
+        return f"an attribute that opens before the hunk may be a cfg: {shown(0, end)}"
+    return None
 
 
 def check_patch(patch: str, surface, forbidden=(),
@@ -275,7 +345,8 @@ def check_patch(patch: str, surface, forbidden=(),
     `surface` and `forbidden` are fnmatch globs over repository paths, where
     `*` also crosses `/`: `crates/x/src/*.cairo` is every Cairo file under it.
     Files may be added and edited, never deleted or renamed, and no `cfg`
-    attribute other than `cfg(test)` may be added.
+    attribute other than `cfg(test)` may be added or edited, however it is laid
+    out: the test runner would compile other code than the account.
 
     None means `apply_patch` changes only files on the surface, none of them
     forbidden, on any disk. So `forbidden` also covers the spellings macOS opens
@@ -285,7 +356,7 @@ def check_patch(patch: str, surface, forbidden=(),
     if size > max_bytes:
         return f"patch is {size} bytes > {max_bytes}"
     try:
-        paths, added = _parse(patch)
+        paths, hunks = _parse(patch)
     except KitError as exc:
         return str(exc)
     spelled: dict[str, str] = {}
@@ -302,10 +373,7 @@ def check_patch(patch: str, surface, forbidden=(),
         other = spelled.setdefault(_spelling(path), path)
         if other != path:
             return f"{other} and {path} are one file on macOS and two on Linux"
-    for line in added:
-        if re.search(r"#\[cfg\((?!test\))", line):
-            return f"cfg other than cfg(test): {line.strip()}"
-    return None
+    return next(filter(None, map(_other_cfg, hunks)), None)
 
 
 def export(repo, commit: str, dest) -> Path:

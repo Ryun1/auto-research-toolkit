@@ -241,6 +241,79 @@ def test_a_cfg_is_found_where_git_sees_the_line():
         assert "cfg other than" in cairo.check_patch(patch, ["src/*"])
 
 
+def cfg_check(body):
+    """check_patch on one hunk of an existing file with this body."""
+    marks = [line[:1] for line in body.splitlines()]
+    old, new = (sum(m in keep for m in marks) for keep in (" -", " +"))
+    patch = headers("a/src/a.cairo", "b/src/a.cairo", f"@@ -9,{old} +9,{new} @@\n{body}")
+    return cairo.check_patch(patch, ["src/*"])
+
+
+# Scarb 2.18.0 was seen to compile the item below each `live` form in some builds
+# and not in others. The rest do not condition it, and are refused all the same.
+@pytest.mark.parametrize("body", [
+    "+#[cfg(feature: 'x')]\n",                                          # live
+    "+#[ cfg(feature: 'x')]\n",                                         # live
+    "+#[cfg (feature: 'x')]\n",                                         # live
+    "+# [\tcfg\r(feature: 'x')]\n",                                     # live
+    "+#[cfg(feature: \"x\")]\n",                                        # live
+    "+#[cfg(not(test))]\n",                                             # live
+    "+#[cfg(test, feature: 'x')]\n",                                    # live
+    "+#[cfg(test)] #[cfg(feature: 'x')]\n",                             # live
+    "+#[\n+cfg\n+(\n+feature\n+:\n+'x'\n+)\n+]\n",                      # live
+    "+#[ // a\n+cfg( /// b )]\n+feature: 'x')]\n",                      # live
+    "+fn s() -> felt252 { '//' } #[cfg(feature: 'x')]\n",               # live
+    "+fn s() -> felt252 { '\\'//' } #[cfg(feature: 'x')]\n",            # live
+    " fn s() -> felt252 { 'a\n+//' } #[cfg(feature: 'x')]\n",           # live
+    "+//' } #[cfg(feature: 'x')]\n",               # live, if a string is open above
+    " #[cfg(\n+    feature: 'x'\n )]\n",                                 # live
+    " #[\n-inline\n+cfg(feature: 'x')\n ]\n",                           # live
+    " #[cfg(\n-    test,\n     feature: 'x'\n )]\n",                      # live
+    "+#[cfg(test), cfg(feature: 'x')]\n",
+    "+#[cfg]\n",
+])
+def test_a_cfg_is_refused_however_it_is_laid_out(body):
+    got = cfg_check(body + " fn f() {}\n")
+    assert got and got.startswith("cfg other than cfg(test): #"), got
+
+
+@pytest.mark.parametrize("body", [
+    " fn f() {}\n+#\n",
+    " fn f() {}\n+#[\n+// why\n",
+    "+cfg(feature: 'x')\n ]\n fn f() {}\n",
+    "+    feature: 'x'\n )]\n fn f() {}\n",
+    "+    not(\n     test\n     )\n )]\n #[inline]\n",
+    "     test,\n+    target: 'lib',\n",
+])
+def test_an_attribute_the_hunk_shows_part_of_is_refused_if_it_may_be_a_cfg(body):
+    got = cfg_check(body)
+    assert got and "may be a cfg" in got, got
+
+
+@pytest.mark.parametrize("body", [
+    "+#[cfg(test)]\n+mod tests {}\n",
+    "+#[ cfg( // only here\n+test ) ]\n+mod tests {}\n",
+    " #[cfg(feature: 'x')]\n+#[inline]\n fn f() {}\n",
+    " #[cfg(\n     feature: 'x'\n )]\n fn f() {\n+    g();\n }\n",
+    "     feature: 'x'\n )]\n fn f() {\n+    g();\n }\n",
+    "+// once behind #[cfg(feature: 'x')]\n",
+    "+let n = 'a'; // lead #\n fn f() {}\n",
+    "+let s = \"## a #[b] #\";\n",
+    "+#[derive(Copy, Drop)]\n+struct S { cfg: u8 }\n",
+    "+#[should_panic(expected: 'cfg')]\n",
+    "+#[derive(\n+    Copy,\n",
+    "     Copy,\n+    Drop,\n )]\n struct S {}\n",
+    "+let cfg = config();\n+let s = ntt(s1, @cfg);\n",
+    "+fn cfg(x: u8) -> u8 { x }\n+let y = cfg(1);\n",
+    "+    a,\n+    f(b, c)\n ];\n let x = 1;\n",
+    "     test,\n+    gas,\n     feature,\n",
+    "+    not(a, b)];\n",
+    "-#[cfg(feature: 'x')]\n fn f() {}\n",
+])
+def test_code_that_adds_no_other_cfg_is_not_refused(body):
+    assert cfg_check(body) is None
+
+
 def test_touched_lists_each_path_once_or_raises():
     patch = (headers("a/src/a.cairo", "b/src/a.cairo") + headers("/dev/null", "b/src/n.cairo")
              + headers("a/src/a.cairo", "b/src/a.cairo"))
