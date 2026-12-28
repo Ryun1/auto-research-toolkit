@@ -1998,8 +1998,11 @@ def cmd_budget(args):
 
 def _budget_report(config, args) -> Report:
     store = _store(config)
-    entries = store.all()
+    # Rows before entries, as `board.snapshot` reads them and for its reason:
+    # a row whose owner is not known yet cannot be excluded, and this best is
+    # what the stop decision is made on.
     all_runs = runs_mod.read_all(config.paths.runs)
+    entries = store.all()
     # Use the same durable reports and reservations as execution admission.
     recorded = budget_mod.recorded_usage(config)
     domain = budget_mod.domain_budget(
@@ -2034,7 +2037,7 @@ def _budget_report(config, args) -> Report:
         target = None
     from . import epochs as epochs_mod
     epoch_runs = epochs_mod.current_rows(config, all_runs)
-    best, excluded = runs_mod.frontier(store, epoch_runs, config.goal)
+    best, excluded = runs_mod.frontier(store, epoch_runs, config.goal, entries)
     # The same yield series the loop feeds its stop decision; without it the
     # yield floor could never fire here, so budget and loop disagreed (#19).
     try:
@@ -2056,8 +2059,8 @@ def _budget_report(config, args) -> Report:
         unmet_required_gates=budget_mod.unmet_required_gates(
             config.goal, store, best),
         independent_confirmation=holdout_passed or budget_mod.independent_confirmation(
-            config.goal, best, runs_mod.confirmation_rows(store, epoch_runs, config.goal),
-            target),
+            config.goal, best,
+            runs_mod.confirmation_rows(store, epoch_runs, config.goal, entries), target),
         holdout=holdout_reason)
 
     # Non-finite objective/target values serialise as bare Infinity/NaN,
@@ -2271,15 +2274,17 @@ def _validate_report(config, args) -> Report:
     # unfinished merge leaves no unmerged path for git to report, and the only
     # symptom downstream is a scanner error naming the wrong file (H83);
     # naming the cause, in every file at once, is the whole point.
-    residue = merge_mod.residue_problems(config)
+    # It has to parse every entry to do that, so it hands the documents on.
+    parsed = {}
+    residue = merge_mod.residue_problems(config, parsed)
     if residue:
         return Report(1, f"\n{len(residue)} problem(s):\n"
                          + "".join(f"  - {p}\n" for p in residue),
                       {"ok": False, "problems": residue, "skipped_runs": 0})
     store = _store(config)
-    entries, read_problems = store.read_all()
+    entries, read_problems = store.read_all(parsed)
     problems += read_problems
-    problems += [f"duplicate entry id: {d}" for d in store.duplicates()]
+    problems += [f"duplicate entry id: {d}" for d in store.duplicates(entries)]
     from . import kits as kits_mod
     problems += kits_mod.problems(config)
     # A stale generated view fails validate (invariant 1) unless the domain
@@ -2337,18 +2342,18 @@ def _validate_report(config, args) -> Report:
         problems.append(str(exc))
     warnings = (view_warnings + validate_mod.inbox_warnings(config)
                 + validate_mod.core_warnings(config)
-                + validate_mod.closure_warnings(config)
+                + validate_mod.closure_warnings(config, entries)
                 + validate_mod.output_warnings(config)
                 + validate_mod.measurement_warnings(config)
-                + validate_mod.revision_warnings(config)
+                + validate_mod.revision_warnings(config, entries)
                 + validate_mod.epoch_warnings(config)
                 + validate_mod.git_warnings(config)
-                + validate_mod.duplicate_warnings(config)
+                + validate_mod.duplicate_warnings(config, entries)
                 + validate_mod.holdout_warnings(config)
                 + validate_mod.evaluator_warnings(config)
                 + validate_mod.kit_warnings(config)
-                + validate_mod.record_floor_warnings(config)
-                + validate_mod.lineage_warnings(config)
+                + validate_mod.record_floor_warnings(config, entries)
+                + validate_mod.lineage_warnings(config, entries)
                 + validate_mod.citation_warnings(config))
 
     # Only the document: warnings and the read-counts summary are prose

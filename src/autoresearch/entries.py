@@ -36,7 +36,9 @@ from __future__ import annotations
 import copy
 import dataclasses
 import datetime as dt
+import functools
 import hashlib
+import io
 import json
 import math
 import pathlib
@@ -635,6 +637,13 @@ FIELDS_SINCE = {"claim.token_sha": "0.11.0", "derived_from": "0.11.0",
                 "result.pin": "0.11.0"}
 
 
+@functools.cache
+def _field_names(cls) -> frozenset[str]:
+    """The fields `cls` declares. Asked for every entry, claim, result and
+    event of every read, and fixed once the class exists."""
+    return frozenset(f.name for f in dataclasses.fields(cls))
+
+
 def _known_fields(cls, data: dict, what: str) -> dict:
     """`data`, or a refusal naming any field this core does not know.
 
@@ -642,9 +651,9 @@ def _known_fields(cls, data: dict, what: str) -> dict:
     along unread would grant the claim by session name again (#33). The
     refusal says why, so a mixed-version fleet sees a version problem rather
     than a raw `TypeError` from a constructor (#45)."""
-    known = {f.name for f in dataclasses.fields(cls)}
-    unknown = sorted(set(data) - known)
-    if unknown:
+    known = _field_names(cls)
+    if not data.keys() <= known:
+        unknown = sorted(set(data) - known)
         from .skills import core_version
         raise SchemaError(
             f"{what} has unknown field(s) {unknown}: this core "
@@ -669,8 +678,10 @@ def _known_fields(cls, data: dict, what: str) -> dict:
 _ENTRY_CACHE: dict[str, dict[str, tuple[tuple[int, int, str], dict]]] = {}
 
 
-def _signature(path: pathlib.Path) -> tuple[int, int, str]:
-    """Size, mtime and a short digest of the bytes.
+def _snapshot(path: pathlib.Path) -> tuple[tuple[int, int, str], bytes]:
+    """One file's signature, and the very bytes its digest was taken from.
+
+    The signature is size, mtime and a short digest of the bytes.
 
     The first two are a cheap filter; the digest is what makes two writes of
     the *same length* inside one filesystem timestamp granularity
@@ -679,10 +690,21 @@ def _signature(path: pathlib.Path) -> tuple[int, int, str]:
     events on disk for six successful writers, two corrections gone with no
     error (sig.golf H16). An entry file is a few kilobytes; reading it is
     cheaper than losing a write.
+
+    The stat comes BEFORE the read, so a write landing between the two leaves
+    a signature that matches no state of the file: the next `save` refuses, and
+    the next scan reads again. The digest is of the bytes handed back, never of
+    a second read, so a caller cannot register one version and parse another.
     """
     stat = path.stat()
+    raw = path.read_bytes()
     return (stat.st_size, stat.st_mtime_ns,
-            hashlib.sha256(path.read_bytes()).hexdigest()[:16])
+            hashlib.sha256(raw).hexdigest()[:16]), raw
+
+
+def _signature(path: pathlib.Path) -> tuple[int, int, str]:
+    """What the file is now, for `save` to compare with what was read."""
+    return _snapshot(path)[0]
 
 
 class Store:
@@ -708,9 +730,14 @@ class Store:
         path = self.path(entry_id)
         if not path.exists():
             raise SchemaError(f"no entry {entry_id!r} at {path}")
-        return self._read(path)
+        try:
+            signature, raw = _snapshot(path)
+        except OSError as exc:
+            raise SchemaError(f"{path}: {exc}") from exc
+        return self._read(path, signature, raw)
 
-    def _read(self, path: pathlib.Path) -> Entry:
+    def _read(self, path: pathlib.Path, signature, raw: bytes,
+              parsed: dict | None = None) -> Entry:
         """One entry file, named for what is wrong with it if anything is.
 
         `all()` and `load()` share this because the residue check and the
@@ -725,17 +752,21 @@ class Store:
         wrote with no guard at all: eight concurrent amends all reported
         success and two corrections were destroyed with no error and nothing to
         rebase, which is the QSB H71 failure on the one path that needed it
-        most (sig.golf H16). The signature is taken BEFORE the read, so a write
-        landing during the read is caught too.
+        most (sig.golf H16). `signature` and `raw` are one `_snapshot`, so what
+        is registered describes the bytes that are parsed here and no others.
+
+        `parsed` is what `merge.residue_problems` already built from these
+        files. A document is taken from it only when its text is the text
+        read here, and is removed, because the entry is built around it.
         """
         from . import merge as merge_mod
+        # Exactly `path.read_text()`, on bytes already in hand: the locale's
+        # encoding, strict errors, universal newlines.
+        body = io.TextIOWrapper(io.BytesIO(raw)).read()
+        text, data = (parsed or {}).pop(path, (None, None))
         try:
-            signature = _signature(path)
-            body = path.read_text()
-        except OSError as exc:
-            raise SchemaError(f"{path}: {exc}") from exc
-        try:
-            data = merge_mod.checked_load(path, body, "resolve the conflict in the file")
+            if text != body:
+                data = merge_mod.checked_load(path, body, "resolve the conflict in the file")
         except merge_mod.Residue as exc:
             raise SchemaError(str(exc)) from None
         except yaml.YAMLError as exc:
@@ -888,17 +919,21 @@ class Store:
     def all(self) -> list[Entry]:
         return self._scan(None)
 
-    def read_all(self) -> tuple[list[Entry], list[str]]:
+    def read_all(self, parsed: dict | None = None) -> tuple[list[Entry], list[str]]:
         """Every entry that loads, and one problem per file that does not.
 
         `all()` refuses on the first malformed file, which is right for a verb
         about to act on the store. `ar validate` exists to name what is wrong,
         and stopping at the first file made a multi-session repair a loop of
-        fix one, re-run, find the next (#32, QSB H320)."""
-        problems: list[str] = []
-        return self._scan(problems), problems
+        fix one, re-run, find the next (#32, QSB H320).
 
-    def _scan(self, problems: list[str] | None) -> list[Entry]:
+        `parsed` hands over the documents `merge.residue_problems` built, so
+        `ar validate` parses each file once; see `_read`."""
+        problems: list[str] = []
+        return self._scan(problems, parsed), problems
+
+    def _scan(self, problems: list[str] | None,
+              parsed: dict | None = None) -> list[Entry]:
         if not self.dir.exists():
             return []
         cache = _ENTRY_CACHE.setdefault(str(self.dir.resolve()), {})
@@ -908,7 +943,7 @@ class Store:
             # or read is not part of the store any more: skip it rather than
             # let one rename kill every store-reading verb (#31, QSB H323).
             try:
-                sig = _signature(path)
+                sig, raw = _snapshot(path)
             except FileNotFoundError:
                 continue
             cached = cache.get(path.name)
@@ -917,7 +952,7 @@ class Store:
                 out.append(Entry.from_dict(copy.deepcopy(cached[1])))
                 continue
             try:
-                entry = self._read(path)
+                entry = self._read(path, sig, raw, parsed)
             except SchemaError as exc:
                 if not path.exists():
                     continue
@@ -926,7 +961,6 @@ class Store:
                 problems.append(str(exc))
                 continue
             seen.add(path.name)
-            cache[path.name] = (sig, entry.to_dict())
             out.append(entry)
         # list() first: a concurrent all() may insert while we prune, and a
         # dict that changes size during comprehension iteration raises.
@@ -941,12 +975,13 @@ class Store:
         used = [e.number for e in self.all() if e.prefix == prefix]
         return f"{prefix}{(max(used) + 1) if used else 1}"
 
-    def duplicates(self) -> list[str]:
+    def duplicates(self, entries: list[Entry] | None = None) -> list[str]:
         """Always empty by construction -- ids are filenames. Kept as an
         explicit, asserted property so the guarantee is tested rather than
-        assumed, which is what H81's vacuous duplicate-id guard was missing."""
+        assumed, which is what H81's vacuous duplicate-id guard was missing.
+        `entries` is the store, when the caller has already read it."""
         seen, dupes = set(), []
-        for entry in self.read_all()[0]:
+        for entry in self.read_all()[0] if entries is None else entries:
             if entry.id in seen:
                 dupes.append(entry.id)
             seen.add(entry.id)

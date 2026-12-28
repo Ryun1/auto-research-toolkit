@@ -32,8 +32,13 @@ def snapshot(config, *, target=None, target_error=None, epoch=None) -> dict:
 
     Raises `AutoresearchError` for an `epoch` the ledger does not have."""
     store = Store(config.paths.entries)
-    entries = store.all()
+    # The rows first, then the entries that own them. An entry is filed before
+    # it is measured, so entries read second hold the owner of every row read
+    # first. The other way round, a scaffold entry and its row filed between
+    # the two reads gave a row with no known owner, which nothing excludes, and
+    # a wiring check stood as the best result (sig.golf H4).
     all_runs, skipped = runs_mod.read_with_skipped(config.paths.runs)
+    entries = store.all()
     # The frontier compares one instrument's rows (#40): the current epoch,
     # or the one `epoch` names. Every other epoch keeps its best row on the
     # board under its own heading, never on the frontier.
@@ -45,7 +50,7 @@ def snapshot(config, *, target=None, target_error=None, epoch=None) -> dict:
             f"no epoch {label!r}; this ledger has "
             f"{', '.join(e.label for e in listed) or 'none'} (see `ar epochs`)")
     chosen = picked[0].rows if picked else []
-    best, excluded = runs_mod.frontier(store, chosen, config.goal)
+    best, excluded = runs_mod.frontier(store, chosen, config.goal, entries)
     doc = build(config, entries, all_runs, target,
                 (best[0], best[1].entry or best[1].id) if best else None,
                 skipped, best_metrics=best[1].metrics if best else None,
@@ -64,7 +69,7 @@ def snapshot(config, *, target=None, target_error=None, epoch=None) -> dict:
     for other in listed:
         if not other.rows or (picked and other is picked[0]):
             continue
-        top, _ = runs_mod.frontier(store, other.rows, config.goal)
+        top, _ = runs_mod.frontier(store, other.rows, config.goal, entries)
         doc["other_epochs"].append({
             **describe_epoch(other),
             "best": ({"objective": top[0], "entry": top[1].entry,

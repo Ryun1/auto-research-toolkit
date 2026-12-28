@@ -9,6 +9,16 @@ problems, never counted as one.
 
 import pathlib
 
+
+def _entries(config, entries):
+    """`entries` as `cmd_validate` read them -- once, for every check, so all
+    of them judge the same store -- or this store's, for a check called alone.
+    A file that will not load is validate's problem already, so a warning pass
+    does not stop on it (#32). The entries are shared: read, never changed."""
+    from .entries import Store
+    return Store(config.paths.entries).read_all()[0] if entries is None else entries
+
+
 #: An inbox file past this size is almost certainly terminal evidence (a
 #: dataset, a binary, a core dump) that belongs in data/artifacts/, not the
 #: handoff queue. Chosen above any plausible memo: the field corpora carry
@@ -58,7 +68,7 @@ def inbox_warnings(config) -> list[str]:
     return warnings
 
 
-def closure_warnings(config) -> list[str]:
+def closure_warnings(config, entries=None) -> list[str]:
     """Terminal entries whose closure states nothing, named with the remedy.
 
     `ar close` refuses a verdict with no `--summary` (sig.golf H18), so these
@@ -68,12 +78,10 @@ def closure_warnings(config) -> list[str]:
     (`ar entry amend <id> --summary ... --why ...`), so this is work to do, not
     a broken record.
     """
-    from .entries import Store
     from .errors import AutoresearchError
     out = []
-    # Files that will not load, and ids no track owns, are validate's
-    # problems already; a warning pass must not stop on them (#32, #18).
-    for entry in Store(config.paths.entries).read_all()[0]:
+    # An id no track owns is validate's problem already (#18).
+    for entry in _entries(config, entries):
         if entry.result is None:
             continue
         try:
@@ -186,7 +194,7 @@ def measurement_warnings(config) -> list[str]:
     return out
 
 
-def revision_warnings(config, limit: int = 10) -> list[str]:
+def revision_warnings(config, entries=None, limit: int = 10) -> list[str]:
     """Cell and slope closures that record no revision (#34).
 
     Those are the closures whose reach is bounded -- "refuted at this width",
@@ -194,9 +202,8 @@ def revision_warnings(config, limit: int = 10) -> list[str]:
     One that names no revision, in its pin or its declared applicability,
     cannot be listed by `ar epochs` when the source moves. One line, however
     many: a corpus closed before the stamp has hundreds."""
-    from .entries import Store
     missing = []
-    for entry in Store(config.paths.entries).read_all()[0]:
+    for entry in _entries(config, entries):
         result = entry.result
         if result is None or result.closure_kind not in ("cell", "slope"):
             continue
@@ -273,7 +280,7 @@ def _normalised(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").lower()).strip().rstrip(".!?;:,")
 
 
-def duplicate_warnings(config, limit: int = 15) -> list[str]:
+def duplicate_warnings(config, entries=None, limit: int = 15) -> list[str]:
     """Closed entries that are the same claim twice (#35).
 
     qsb's dupe sweep found 54 duplicate claim pairs, 10 with contradictory
@@ -282,10 +289,9 @@ def duplicate_warnings(config, limit: int = 15) -> list[str]:
     or their hypotheses match once case, spacing and trailing punctuation
     are set aside. Named in one warning; the pair marked contradictory is
     the one to settle first (`ar close ... superseded --superseded-by`)."""
-    from .entries import Store
     from .errors import AutoresearchError
     groups: dict = {}
-    for entry in Store(config.paths.entries).read_all()[0]:
+    for entry in _entries(config, entries):
         if entry.result is None:
             continue
         try:
@@ -351,16 +357,16 @@ def holdout_warnings(config) -> list[str]:
             f"index (`git rm --cached`) and gitignore them"]
 
 
-def record_floor_warnings(config) -> list[str]:
+def record_floor_warnings(config, entries=None) -> list[str]:
     """The `min_core` this domain's records need, when it is not declared (#45).
 
     Records now carry fields an older core refuses to read (`FIELDS_SINCE`).
     Without a floor, a machine on an older install finds out from a schema
     refusal mid-session; with one, `ar doctor` refuses the install first."""
-    from .entries import FIELDS_SINCE, Store
+    from .entries import FIELDS_SINCE
     from .upstream import version_tuple
     present = set()
-    for entry in Store(config.paths.entries).read_all()[0]:
+    for entry in _entries(config, entries):
         if entry.claim and entry.claim.token_sha:
             present.add("claim.token_sha")
         if entry.derived_from:
@@ -380,12 +386,11 @@ def record_floor_warnings(config) -> list[str]:
             + (f" (declared: {floor})" if floor else "")]
 
 
-def lineage_warnings(config, limit: int = 15) -> list[str]:
+def lineage_warnings(config, entries=None, limit: int = 15) -> list[str]:
     """Entries whose `parent` or `derived_from` names no entry (#48): the
     graph drops the edge and ranking reads the entry as a root, so lineage
     lost to a deletion or a typo is silent everywhere else."""
-    from .entries import Store
-    entries = Store(config.paths.entries).read_all()[0]
+    entries = _entries(config, entries)
     ids = {e.id for e in entries}
     dangling = [f"{e.id} -> {field} {target}"
                 for e in entries

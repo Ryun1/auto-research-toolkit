@@ -363,7 +363,7 @@ def best_run(records, goal):
     return best
 
 
-def frontier(store, records, goal):
+def frontier(store, records, goal, entries=None):
     """`(best, excluded)` -- the record's frontier, and the best row left out.
 
     A row whose owning entry is declared `scaffold` is a wiring check: its
@@ -378,8 +378,13 @@ def frontier(store, records, goal):
     out (see `exclusion_reason`), so a
     caller can *name* what it dropped: a row that vanishes without a word reads
     as a frontier that did not move.
+
+    `entries` is the store, when the caller has already read it: a verb that
+    ranks several epochs reads the entries once, and every epoch is judged
+    against the same ones. They must have been read AFTER `records`, or a row
+    filed in between has no owner here and cannot be excluded as scaffold.
     """
-    best, left_out, why, _suspect = _admit(store, records, goal)
+    best, left_out, why, _suspect = _admit(store, records, goal, entries)
     excluded = best_run(left_out, goal)
     if excluded is not None:
         excluded = (*excluded, why[id(excluded[1])])
@@ -407,12 +412,12 @@ def standing(store, records, goal) -> dict[str, tuple[str, str]]:
     return out
 
 
-def _admit(store, records, goal):
+def _admit(store, records, goal, entries=None):
     """`(best, left_out, why, suspect)`: the frontier's one classification.
     `why` maps `id(record)` to the reason it was left out; `suspect` holds
     the ids of rows waiting on a second session."""
     findings, left_out, why, suspect = [], [], {}, set()
-    entries = entry_index(store)
+    entries = entry_index(store, entries)
     for record in records:
         reason = exclusion_reason(store, record, goal, entries)
         if reason:
@@ -460,11 +465,11 @@ def started_at(record) -> float:
         and not isinstance(value, bool) else 0.0
 
 
-def confirmation_rows(store, records, goal) -> list[RunRecord]:
+def confirmation_rows(store, records, goal, entries=None) -> list[RunRecord]:
     """The rows `independent_confirmation` may read: frontier-eligible, and
     not held as suspect (#39) -- a row the frontier will not believe is not
-    a second measurement of anything."""
-    entries = entry_index(store)
+    a second measurement of anything. `entries` as `frontier` takes it."""
+    entries = entry_index(store, entries)
     eligible = [r for r in records
                 if exclusion_reason(store, r, goal, entries) is None]
     if goal.suspect.k is None:
@@ -488,11 +493,14 @@ def scored_rows(records, goal) -> list[tuple[float, RunRecord]]:
     return out
 
 
-def entry_index(store) -> dict | None:
+def entry_index(store, entries=None) -> dict | None:
     """Every readable entry by id, read once (#46). `exclusion_reason` loaded
     the owning entry from disk per row -- 13,000 YAML parses, about 50 s, on
     a qsb-sized ledger for every frontier read. An unreadable file is simply
-    absent, which is what a failed load meant there too."""
+    absent, which is what a failed load meant there too. `entries` already
+    read by the caller are indexed as they are, not read again."""
+    if entries is not None:
+        return {entry.id: entry for entry in entries}
     read_all = getattr(store, "read_all", None)
     if read_all is None:
         return None              # a load-only store: fall back to per-row loads
