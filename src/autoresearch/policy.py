@@ -213,7 +213,12 @@ class Policy:
                     # matches less when case is ignored.
                     or _regex_hits(rule.pattern, [raw])
                     or _regex_hits(rule.pattern, [raw, bare, typed],
-                                   re.IGNORECASE)):
+                                   re.IGNORECASE)
+                    # A regex is open at its end; a glob has to be told that
+                    # arguments may follow the command it names.
+                    or (rule.regex_error() is not None
+                        and any(_reads(form, f"{rule.pattern} *")
+                                for form in (normalised, bare)))):
                 raise PolicyError(
                     f"refused: {raw!r} is human-only.\n  {rule.describe()}\n"
                     "  An agent may prepare and recommend this action, never take it.")

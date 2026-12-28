@@ -154,8 +154,9 @@ def test_the_dot_of_a_glob_is_not_dropped():
 
 
 @pytest.mark.parametrize("pattern, refused, allowed", [
-    ("*/deploy", ["bin/deploy", "bin//DEPLOY", "a/b/deploy"],
-     ["deploy", "bin/deployer", "ls bin"]),
+    ("*/deploy", ["bin/deploy", "bin//DEPLOY", "a/b/deploy", "bin/deploy --now",
+                  "./deploy --now", "sudo bin/x/../deploy a b"],
+     ["deploy", "bin/deployer", "bin/deployer --now", "ls bin"]),
     ("*/deploy *", ["bin/deploy --now"], ["bin/deployer"]),
     ("**/x/[ab]", ["bin/x/a"], ["bin/x/c"]),
 ])
