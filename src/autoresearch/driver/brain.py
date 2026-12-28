@@ -27,8 +27,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -605,6 +603,9 @@ class TypeSafeBrain:
         raise AutoresearchError(str(last)) from last.__cause__
 
     def _post_once(self, payload: dict) -> dict:
+        import urllib.error
+        import urllib.request
+
         request = urllib.request.Request(
             self.url, data=json.dumps(payload, default=str).encode(),
             headers={"Authorization": f"Bearer {self.api_key}",

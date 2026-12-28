@@ -16,7 +16,6 @@ from pathlib import Path
 
 from . import attempts, budget, evaluator, holdout, runs, tamper
 from .claims import Claims, Lock
-from .driver.loop import Coordinator, Phase
 from .entries import Event, Store
 from .errors import AutoresearchError
 from .workspaces import Pool
@@ -217,6 +216,11 @@ def complete(config, identity, session, report):
     row reverts to assigned with no receipt written, and a corrected report
     re-runs this command (H9).
     """
+    # Loaded here, not at the top: every verb registers this module's parser and
+    # only this one needs the coordinator. Before any write, so a failed import
+    # cannot strand a row in `completing`.
+    from .driver.loop import Coordinator, Phase
+
     if not isinstance(report, dict):
         raise AutoresearchError("completion report must be a JSON object")
     with _lock(config, identity, session):

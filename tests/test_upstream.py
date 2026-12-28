@@ -8,6 +8,7 @@ and what lands is always the resolved SHA, never a moving ref name.
 import json
 import pathlib
 import subprocess
+from importlib import metadata
 
 import pytest
 
@@ -484,7 +485,7 @@ def test_an_editable_install_reports_the_version_in_the_checkout(tmp_path,
     checkout.mkdir()
     (checkout / "pyproject.toml").write_text(
         '[project]\nname = "autoresearch"\nversion = "9.9.9"\n')
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.1.0", json.dumps({"url": f"file://{checkout}",
                              "dir_info": {"editable": True}})))
     assert up.installed().version == "9.9.9"
@@ -493,14 +494,14 @@ def test_an_editable_install_reports_the_version_in_the_checkout(tmp_path,
 def test_a_wheel_install_still_reports_what_pip_recorded(tmp_path, monkeypatch):
     """Only an editable install has a checkout to read; a wheel's metadata is
     the only source there is."""
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.1.0", json.dumps({"url": "https://example.invalid/x.tar.gz"})))
     assert up.installed().version == "0.1.0"
 
 
 def test_an_editable_checkout_without_a_pyproject_falls_back(tmp_path,
                                                              monkeypatch):
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.1.0", json.dumps({"url": f"file://{tmp_path}/gone",
                              "dir_info": {"editable": True}})))
     assert up.installed().version == "0.1.0"
@@ -549,7 +550,7 @@ def test_a_directory_install_stamps_the_commit_setup_py_recorded(monkeypatch):
     pip records no commit. starks H10-H12 were filed as `core: 0.12.0` by a
     core built after 0.12.0 -- the build record is what names it."""
     from autoresearch.skills import core_version
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.13.0", json.dumps({"url": "file:///src/core", "dir_info": {}})))
     monkeypatch.setattr(up, "_build_info", lambda: {
         "commit": SHA, "dirty": False, "tags": ()})
@@ -559,7 +560,7 @@ def test_a_directory_install_stamps_the_commit_setup_py_recorded(monkeypatch):
 
 def test_a_dirty_build_says_so(monkeypatch):
     from autoresearch.skills import core_version
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.13.0", json.dumps({"url": "file:///src/core", "dir_info": {}})))
     monkeypatch.setattr(up, "_build_info", lambda: {
         "commit": SHA, "dirty": True, "tags": ("v0.13.0",)})
@@ -568,7 +569,7 @@ def test_a_dirty_build_says_so(monkeypatch):
 
 def test_a_clean_release_build_still_says_just_the_version(monkeypatch):
     from autoresearch.skills import core_version
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.13.0", json.dumps({"url": "file:///src/core", "dir_info": {}})))
     monkeypatch.setattr(up, "_build_info", lambda: {
         "commit": SHA, "dirty": False, "tags": ("v0.13.0",)})
@@ -580,7 +581,7 @@ def test_a_clean_release_build_still_says_just_the_version(monkeypatch):
 
 
 def test_a_git_install_of_the_release_tag_stamps_the_version(monkeypatch):
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.13.0", json.dumps({"url": "https://example.invalid/core",
                               "vcs_info": {"vcs": "git", "commit_id": SHA,
                                            "requested_revision": "v0.13.0"}})))
@@ -589,7 +590,7 @@ def test_a_git_install_of_the_release_tag_stamps_the_version(monkeypatch):
 
 
 def test_a_git_install_ignores_a_build_record_for_another_commit(monkeypatch):
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.13.0", json.dumps({"url": "https://example.invalid/core",
                               "vcs_info": {"vcs": "git", "commit_id": SHA}})))
     monkeypatch.setattr(up, "_build_info", lambda: {
@@ -600,7 +601,7 @@ def test_a_git_install_ignores_a_build_record_for_another_commit(monkeypatch):
 
 
 def test_no_commit_anywhere_leaves_the_bare_version(monkeypatch):
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.13.0", json.dumps({"url": "file:///src/core", "dir_info": {}})))
     monkeypatch.setattr(up, "_build_info", lambda: None)
     assert up.installed().stamp() == "0.13.0"
@@ -617,7 +618,7 @@ def test_an_editable_install_reads_its_checkout_now(tmp_path, monkeypatch):
     g("add", "-A")
     g("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "c")
     head = g("rev-parse", "HEAD")
-    monkeypatch.setattr(up.metadata, "distribution", lambda name: _FakeDist(
+    monkeypatch.setattr(metadata, "distribution", lambda name: _FakeDist(
         "0.1.0", json.dumps({"url": f"file://{tmp_path}",
                              "dir_info": {"editable": True}})))
     assert up.installed().stamp() == f"1.2.0+g{head[:7]}"
