@@ -21,6 +21,7 @@ from autoresearch.config import DomainConfig
 from autoresearch.entries import Entry, Store
 from autoresearch.errors import ConfigError
 from autoresearch.runs import RunRecord
+from conftest import add_many_files
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.com",
@@ -355,6 +356,14 @@ def test_a_slot_cannot_measure_a_candidate_as_if_it_were_the_primary(domain, cap
         rc = cli.main(["--domain", str(slot), "measure", "--candidate", str(slot)])
     assert rc == 2
     assert "is itself a workspace slot" in capsys.readouterr().err
+
+
+def test_a_session_of_a_large_tree_is_checked_out_in_parallel(domain, checkout_workers):
+    files = add_many_files(domain.paths.root)
+    session_mod.create(domain, "loop-a")
+    wt = worktree_of(domain, "loop-a")
+    assert checkout_workers() > 0
+    assert {rel: (wt / rel).read_text() for rel in files} == files
 
 
 # -- holdout (#42) -----------------------------------------------------------

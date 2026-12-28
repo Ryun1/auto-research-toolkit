@@ -7,6 +7,7 @@ import pytest
 
 from autoresearch.errors import ClaimError
 from autoresearch.workspaces import Pool
+from conftest import add_many_files
 
 
 def _hold_operation_lock(root, connection):
@@ -244,3 +245,14 @@ def test_interrupted_recovery_preserves_original_archive(sandbox, checkpoint):
     assert list((pool.root / "recovered").iterdir()) == archives
     assert (archive / "receipt.json").read_bytes() == receipt_bytes
     assert (Path(receipt["archive"]) / "evidence.bin").read_bytes() == evidence
+
+
+def test_a_slot_of_a_large_tree_is_checked_out_in_parallel(git_umbrella, checkout_workers):
+    """`git worktree add` writes one file at a time unless told otherwise, and
+    holds the pool lock while it does."""
+    from autoresearch.config import DomainConfig
+    files = add_many_files(git_umbrella)
+    with Pool(DomainConfig.load(git_umbrella), "coordinator") as pool:
+        slot = pool.acquire("w1")
+        assert checkout_workers() > 0
+        assert {rel: (slot.path / rel).read_text() for rel in files} == files

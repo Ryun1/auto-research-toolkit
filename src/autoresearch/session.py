@@ -47,7 +47,7 @@ import subprocess
 from . import runs
 from .config import CONFIG_NAME
 from .errors import ConfigError, SchemaError
-from .workspaces import is_git_repo
+from .workspaces import PARALLEL_CHECKOUT, is_git_repo
 
 #: A session name becomes one path component beside the domain root, so it is
 #: deliberately stricter than the workspace pool's: lowercase slugs only.
@@ -209,7 +209,7 @@ def create(config, name) -> dict:
     domain_toml = root / CONFIG_NAME
     base = _git(root, "rev-parse", "HEAD").stdout.strip()
     parent.mkdir(parents=True, exist_ok=True)
-    _git(root, "worktree", "add", str(worktree), "HEAD")
+    _git(root, *PARALLEL_CHECKOUT, "worktree", "add", str(worktree), "HEAD")
     # The holdout never reaches a session either (#42): the same strip the
     # workspace pool applies, skip-worktree included, so the session's own
     # `commit -a` cannot delete it from the primary on merge.

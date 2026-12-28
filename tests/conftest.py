@@ -1,3 +1,5 @@
+import json
+import os
 import pathlib
 import re
 import shutil
@@ -104,6 +106,44 @@ def memo(config, name="inbox/m.md", text="evidence"):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     return name
+
+
+@pytest.fixture
+def checkout_workers(monkeypatch, tmp_path):
+    """Returns a function counting the parallel checkout workers git has spawned
+    since the test began, from git's own trace. The developer's git config is
+    shut out: a `checkout.workers` there would answer for the code under test."""
+    version = subprocess.run(["git", "version"], capture_output=True, text=True,
+                             check=True).stdout
+    if tuple(map(int, re.findall(r"\d+", version)[:2])) < (2, 32):
+        pytest.skip("parallel checkout needs git 2.32")
+    if (os.cpu_count() or 1) < 2:
+        pytest.skip("one core is one worker, which git runs sequentially")
+    trace = tmp_path / "git-trace.jsonl"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def count():
+        events = map(json.loads, trace.read_text().splitlines())
+        return sum(e["event"] == "child_start" and "checkout--worker" in e["argv"]
+                   for e in events)
+    return count
+
+
+def add_many_files(root, count=150):
+    """Commit enough files under `root` to clear git's parallel-checkout
+    threshold (100), and return their contents by relative path."""
+    files = {f"bulk/{i:03}.txt": f"file {i}\n" for i in range(count)}
+    (root / "bulk").mkdir()
+    for rel, text in files.items():
+        (root / rel).write_text(text)
+    who = ("-c", "user.name=t", "-c", "user.email=t@example.com",
+           "-c", "commit.gpgsign=false")
+    for args in (("add", "bulk"), ("commit", "-q", "-m", "bulk")):
+        subprocess.run(["git", *who, *args], cwd=root, check=True,
+                       capture_output=True)
+    return files
 
 
 def race_next_id(monkeypatch, title="theirs"):
