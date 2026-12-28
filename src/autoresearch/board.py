@@ -32,8 +32,13 @@ def snapshot(config, *, target=None, target_error=None, epoch=None) -> dict:
 
     Raises `AutoresearchError` for an `epoch` the ledger does not have."""
     store = Store(config.paths.entries)
-    entries = store.all()
+    # The rows first, then the entries that own them. An entry is filed before
+    # it is measured, so entries read second hold the owner of every row read
+    # first. The other way round, a scaffold entry and its row filed between
+    # the two reads gave a row with no known owner, which nothing excludes, and
+    # a wiring check stood as the best result (sig.golf H4).
     all_runs, skipped = runs_mod.read_with_skipped(config.paths.runs)
+    entries = store.all()
     # The frontier compares one instrument's rows (#40): the current epoch,
     # or the one `epoch` names. Every other epoch keeps its best row on the
     # board under its own heading, never on the frontier.

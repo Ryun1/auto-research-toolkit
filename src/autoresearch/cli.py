@@ -1998,8 +1998,11 @@ def cmd_budget(args):
 
 def _budget_report(config, args) -> Report:
     store = _store(config)
-    entries = store.all()
+    # Rows before entries, as `board.snapshot` reads them and for its reason:
+    # a row whose owner is not known yet cannot be excluded, and this best is
+    # what the stop decision is made on.
     all_runs = runs_mod.read_all(config.paths.runs)
+    entries = store.all()
     # Use the same durable reports and reservations as execution admission.
     recorded = budget_mod.recorded_usage(config)
     domain = budget_mod.domain_budget(

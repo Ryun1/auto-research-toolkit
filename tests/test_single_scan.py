@@ -12,7 +12,7 @@ import pathlib
 import pytest
 import yaml
 
-from autoresearch import cli, entries, epochs, merge, validate
+from autoresearch import cli, entries, epochs, merge, runs, validate
 from autoresearch.entries import Store
 from autoresearch.errors import SchemaError
 from autoresearch.runs import RunRecord, append
@@ -84,6 +84,41 @@ def test_a_frontier_verb_still_refuses_a_malformed_store(corpus, verb, capsys):
     (corpus.paths.entries / "Q2.yaml").write_text("id: [unclosed\n")
     assert _ar(corpus, verb) != 0
     assert "Q2.yaml" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("after", ["entries", "runs"])
+@pytest.mark.parametrize("verb", ["board", "budget"])
+def test_a_scaffold_row_filed_between_the_two_reads_is_never_best(
+        corpus, store, verb, after, monkeypatch, capsys):
+    """sig.golf H4: the entries are read once and judge every row, so a peer
+    that files a wiring check and its run straight after either read must not
+    leave the row on the frontier with no owner to exclude it."""
+    filed = []
+
+    def peer():
+        if not filed:
+            filed.append(1)
+            make_entry(Store(corpus.paths.entries), "Q9", scaffold=True)
+            append(corpus.paths.runs / "peer.jsonl", RunRecord(
+                id="wire", metrics={"ops": 1.0, "peak": 1.0}, session="peer",
+                entry="Q9", provenance={
+                    "host": "x", "evaluator_sha": epochs.current_key(corpus)[0]}))
+
+    def then_peer(real):
+        def read(*a, **kw):
+            out = real(*a, **kw)
+            peer()
+            return out
+        return read
+
+    if after == "entries":
+        monkeypatch.setattr(Store, "all", then_peer(Store.all))
+    else:
+        for name in ("read_all", "read_with_skipped"):
+            monkeypatch.setattr(runs, name, then_peer(getattr(runs, name)))
+    assert _ar(corpus, verb, "--json") == 0
+    best = json.loads(capsys.readouterr().out)["best"]
+    assert filed and (best["objective"] if verb == "board" else best) == 8
 
 
 def test_a_cold_read_takes_the_bytes_once(corpus, store, monkeypatch):

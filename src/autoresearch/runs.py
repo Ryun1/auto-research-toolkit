@@ -381,7 +381,8 @@ def frontier(store, records, goal, entries=None):
 
     `entries` is the store, when the caller has already read it: a verb that
     ranks several epochs reads the entries once, and every epoch is judged
-    against the same ones.
+    against the same ones. They must have been read AFTER `records`, or a row
+    filed in between has no owner here and cannot be excluded as scaffold.
     """
     best, left_out, why, _suspect = _admit(store, records, goal, entries)
     excluded = best_run(left_out, goal)
