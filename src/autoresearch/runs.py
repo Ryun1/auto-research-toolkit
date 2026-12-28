@@ -553,10 +553,10 @@ def _file_signature(path: pathlib.Path) -> tuple[int, int]:
 #: the only write rows ever get, one writer per session file (H100, H129) --
 #: or any other change re-parses the whole file on the next read. A read replaces
 #: its own directory's table and no other, so readers of two directories do not
-#: evict each other. `strict` is part of the key: a file whose foreign rows were skipped under the default
-#: reader must not satisfy a strict reader that has to raise on them. Parsed
-#: errors are never cached -- a malformed line raises on every call until the
-#: row is fixed. The cached records are handed out as-is: rows are read-only
+#: evict each other. `strict` is part of the key: a file whose foreign rows were
+#: skipped under the default reader must not satisfy a strict reader that has to
+#: raise on them. Parsed errors are never cached -- a malformed line raises on
+#: every call until the row is fixed. The cached records are handed out as-is: rows are read-only
 #: evidence, and every writer in this codebase goes through `append`, never
 #: through a record read back from disk.
 _RUNS_CACHE: dict[tuple[str, bool], dict[str, tuple[tuple[int, int], list, int]]] = {}
