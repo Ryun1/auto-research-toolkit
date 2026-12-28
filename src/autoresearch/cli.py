@@ -1025,6 +1025,21 @@ def cmd_entry_amend(args):
             "title", "hypothesis", "core", "repro", "observed", "expected",
             "parent", "kind", "prediction", "bar", "why_filed", "scaffold"))
         if value is not None}
+    # A dated note is its own act, not a `--hypothesis` value: that one
+    # replaces, so a curator appending a premise note had to pass the whole old
+    # text back, and overwrote it (starks H16). It goes into `hypothesis`
+    # because older cores refuse a record field they do not know.
+    note = getattr(args, "append_note", None)
+    if note is not None:
+        note = note.strip()
+        if not note:
+            raise AutoresearchError(
+                "--append-note needs text; nothing was written")
+        if "hypothesis" in changes:
+            raise AutoresearchError(
+                "--hypothesis replaces the text --append-note adds to; pass "
+                "one of them")
+        note = f"[{_iso()[:10]} {args.session}] {note}"
     # The three filing-time fields a wrong number hides in. They are corrected
     # in place like any other field, and like `reprice` and
     # `correct_result_text` they demand a reason: `prediction` and `bar` are
@@ -1100,7 +1115,7 @@ def cmd_entry_amend(args):
         # Correcting a closure's own text is a different act from editing an
         # open entry's fields: it is legal on a terminal entry, it leaves the
         # status and the verdict alone, and it demands a reason (QSB H82).
-        if changes or added or dropped:
+        if changes or added or dropped or note:
             raise AutoresearchError(
                 "--summary/--reopen-condition correct a closure's text; pass "
                 "them alone or run the two amends separately")
@@ -1114,7 +1129,7 @@ def cmd_entry_amend(args):
         # One writer for the class declaration, mirroring `close --relabel`:
         # the result is untouched apart from the typed field, and the reason
         # is mandatory (entries.set_evidence_class refuses without one).
-        if changes or added or dropped:
+        if changes or added or dropped or note:
             raise AutoresearchError(
                 "--evidence-class is a reclassification, not a field edit; "
                 "pass it alone or run the two amends separately")
@@ -1124,7 +1139,7 @@ def cmd_entry_amend(args):
         _render_views(config)
         print(f"{entry.id} evidence class set to {args.evidence_class}")
         return 0
-    if not changes and not added and not dropped:
+    if not changes and not added and not dropped and not note:
         raise AutoresearchError(
             "amend needs at least one field to change; nothing was written")
     # The previous value rides along in the event: an amend is a blind
@@ -1134,19 +1149,26 @@ def cmd_entry_amend(args):
     previous = {name: getattr(entry, name) for name in changes}
     for name, value in changes.items():
         setattr(entry, name, value)
+    if note:
+        old = entry.hypothesis.rstrip()
+        entry.hypothesis = f"{old}\n\n{note}" if old else note
     entry.history.append(Event(_iso(), "amend", args.session, "set " + ", ".join(
         [f"{name}={changes[name]!r} (was {previous[name]!r})"
          for name in sorted(changes)]
+        # Only the note: the text it was added to is still in the record.
+        + ([f"hypothesis += {note!r}"] if note else [])
         + [f"{name} += {added[name]!r}" for name in sorted(added)]
         + [f"{name} -= {dropped[name]!r}" for name in sorted(dropped)]
         + ([f"result.mechanisms={entry.result.mechanisms!r} (was {closure_was!r})"]
            if closure_was is not None else []))
-        + (f": {args.why}" if closure_was is not None else "")))
+        + (f": {args.why}" if closure_was is not None or (note and args.why)
+           else "")))
     entry.updated = _iso()
     store.save(entry)
     _render_views(config)
-    touched = list(dict.fromkeys([*sorted(changes), *sorted(added),
-                                  *sorted(dropped)]))
+    touched = list(dict.fromkeys([*sorted(changes),
+                                  *(["hypothesis"] if note else []),
+                                  *sorted(added), *sorted(dropped)]))
     print(f"{entry.id} amended: {', '.join(touched)}")
     return 0
 
@@ -2847,6 +2869,10 @@ def build_parser(plugins_spec: tuple[str, ...] = (), root=None, config=None) -> 
     amend.add_argument("id")
     amend.add_argument("--title", help="correct the title")
     amend.add_argument("--hypothesis", help="correct the hypothesis text")
+    amend.add_argument("--append-note", dest="append_note", metavar="TEXT",
+                       help="add a note to the hypothesis, stamped with the "
+                            "date and --session; never replaces text "
+                            "(starks H16)")
     amend.add_argument("--core", help="core version the defect was observed on")
     amend.add_argument("--repro", help="command or path that demonstrates it")
     amend.add_argument("--observed", help="what actually happened")
