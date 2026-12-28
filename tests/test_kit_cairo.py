@@ -135,6 +135,121 @@ def test_check_patch_refuses_an_oversized_patch():
     assert "bytes >" in cairo.check_patch(patch, SURFACE)
 
 
+# -- a patch that passes changes no forbidden file ----------------------------
+#
+# Each form below was applied by git 2.55 to a file the check had not seen, or
+# is one git refuses today and the kit does not leave to it.
+
+V = "src/verifier/v.cairo"
+EDIT = "@@ -1 +1 @@\n-old\n+new\n"
+
+
+def headers(old, new=None, hunk=EDIT):
+    return f"--- {old}\n+++ {new or old}\n{hunk}"
+
+
+def git_diff(path, *details, to=None):
+    return "\n".join([f"diff --git a/{path} b/{to or path}", *details, ""])
+
+
+@pytest.mark.parametrize("patch, reason", [
+    (git_diff(V, "index 3367afd..3e75765 100644", "GIT binary patch", "literal 4",
+              "LcmZQzWMT#Y01f~L", "", "literal 4", "LcmZQzWMT#Y01f~L", ""), "'GIT binary patch'"),
+    (git_diff("src/a.cairo", "Binary files a/src/a.cairo and b/src/a.cairo differ"),
+     "'Binary files"),
+    (git_diff("src/a.cairo", f"index {'1' * 40}..{'2' * 40} 100644",
+              "Files a/src/a.cairo and b/src/a.cairo differ"), "'Files a/"),
+    (git_diff("src/verifier/n.cairo", "new file mode 100644", "index 0000000..e69de29"),
+     "outside the edit surface"),
+    (git_diff(V, "old mode 100644", "new mode 100755"), "outside the edit surface"),
+    (git_diff("src/a.cairo", "similarity index 100%", "copy from src/a.cairo",
+              "copy to src/verifier/n.cairo", to="src/verifier/n.cairo"), "'diff --git"),
+    (git_diff("src/a.cairo", "similarity index 100%", "copy from src/a.cairo",
+              "copy to src/verifier/n.cairo"), "'similarity index"),
+    (git_diff("src/a.cairo", "rename to src/verifier/n.cairo"), "deletes or renames"),
+    (git_diff(V, "similarity index 100%", f"rename old {V}", "rename new src/n.cairo",
+              to="src/n.cairo"), "deletes or renames"),
+    (git_diff("src/a.cairo", "deleted file mode 100644"), "deletes or renames"),
+    (headers(f'"a/{V}"', f'"b/{V}"'), "understands"),
+    (git_diff("src/my dir/fixtures.cairo") + headers(
+        "a/src/my dir/fixtures.cairo\t", "b/src/my dir/fixtures.cairo\t"),
+     "outside the edit surface"),
+    (headers(f" a/{V}", f" b/{V}"), "understands"),             # two spaces
+    (headers(f"src/{V}"), "understands"),                       # git strips one component
+    (headers("a/src/x\tverifier\t2026-01-01 00:00:00 +0000",
+             "b/src/x\tverifier\t2026-01-01 00:00:00 +0000"), "understands"),
+    (headers("a/src/a.cairo 2026-01-01 00:00:00 +0000",
+             "b/src/a.cairo 2026-01-01 00:00:00 +0000"), "name with a space"),
+    (headers("a/src/a.cairo", "b/src/a.cairo\t1970-01-01 00:00:00 +0000",
+             "@@ -1 +0,0 @@\n-old\n"), "deletes or renames"),
+    (git_diff(V) + headers("a/src/a.cairo", "b/src/a.cairo"), "one file header names"),
+    (git_diff("src/a.cairo") + headers(f"a/{V}", f"b/{V}"), "one file header names"),
+    (headers("a/src/a.cairo", "b/src/b.cairo"), "one file header names"),
+    (git_diff("src/l", "new file mode 120000") + headers(
+        "/dev/null", "b/src/l", "@@ -0,0 +1 @@\n+verifier\n\\ No newline at end of file\n")
+     + headers("a/src/l/v.cairo", "b/src/l/v.cairo"), "'new file mode 120000'"),
+    (git_diff("src/sub", "new file mode 160000"), "'new file mode 160000'"),
+    (headers("a/src/./a.cairo", "b/src/./a.cairo"), "not a plain repository path"),
+    (headers("a/src//verifier/v.cairo", "b/src//verifier/v.cairo"),
+     "not a plain repository path"),
+    (headers("a//src/a.cairo", "b//src/a.cairo"), "escapes the repository"),
+    (headers("/dev/null", "b/src/a.cairo/..NamedFork/rsrc", "@@ -0,0 +1 @@\n+x\n"),
+     "not a plain repository path"),
+    ((git_diff("src/a.cairo") + headers("a/src/a.cairo", "b/src/a.cairo"))
+     .replace("\n", "\r\n"), "\\r'"),
+    ("junk " + git_diff(V) + headers(f"a/{V}", f"b/{V}"), "outside the edit surface"),
+    (EDIT + headers("a/src/a.cairo", "b/src/a.cairo"), "'@@ -1 +1 @@'"),
+    (headers("a/src/a.cairo", "b/src/a.cairo", ""), "no hunk"),
+    (headers("a/src/a.cairo", "b/src/a.cairo", "@@ -1,2 +1,2 @@\n-old\n+new\n"),
+     "before its line counts"),
+    (headers("a/src/a.cairo", "b/src/a.cairo", "@@ -1 +1 @@\n-old\n-old\n+new\n"),
+     "does not match its line counts"),
+])
+def test_a_header_that_reaches_another_file_is_refused_and_named(patch, reason):
+    got = cairo.check_patch(patch, ["src/*"], ["src/verifier/*", "*/fixtures*"])
+    assert got and reason in got, got
+
+
+@pytest.mark.parametrize("path", [
+    "src/VERIFIER/v.cairo", "SRC/verifier/v.cairo", "src/Caf\u00e9.cairo",
+    "src/cafe\u0301.cairo", "src/CAFE\u0301.cairo", "src/veri\u200cfier/v.cairo",
+    "src/fixture\u017f.cairo",
+])
+def test_a_forbidden_file_is_forbidden_under_every_spelling(path):
+    """macOS opens each of these as the forbidden file (the zero-width one on
+    HFS+), and the answer does not depend on the disk that is asked."""
+    forbidden = ["src/verifier/*", "src/caf?.cairo", "*/Fixtures*"]
+    assert cairo.check_patch(headers(f"a/{path}", f"b/{path}"), ["*"], forbidden)
+
+
+def test_the_surface_matches_as_written():
+    patch = headers("a/SRC/a.cairo", "b/SRC/a.cairo")
+    assert "outside the edit surface" in cairo.check_patch(patch, ["src/*"])
+
+
+def test_two_spellings_of_one_path_are_refused():
+    """On macOS the second overwrites the first; Linux builds both."""
+    patch = "".join(headers("/dev/null", f"b/src/{name}.cairo", "@@ -0,0 +1 @@\n+x\n")
+                    for name in ("n", "N"))
+    assert "src/n.cairo and src/N.cairo are one file" in cairo.check_patch(patch, ["src/*"])
+
+
+def test_a_cfg_is_found_where_git_sees_the_line():
+    """Only a line feed ends a patch line, and `+++` can be an added line."""
+    for line in ("let x = 1;\x0c#[cfg(feature: 'x')]", "++ #[cfg(feature: 'x')]"):
+        patch = headers("a/src/a.cairo", "b/src/a.cairo", f"@@ -0,0 +1 @@\n+{line}\n")
+        assert "cfg other than" in cairo.check_patch(patch, ["src/*"])
+
+
+def test_touched_lists_each_path_once_or_raises():
+    patch = (headers("a/src/a.cairo", "b/src/a.cairo") + headers("/dev/null", "b/src/n.cairo")
+             + headers("a/src/a.cairo", "b/src/a.cairo"))
+    assert cairo.touched(patch) == ["src/a.cairo", "src/n.cairo"]
+    assert cairo.touched("") == []
+    with pytest.raises(KitError, match="GIT binary patch"):
+        cairo.touched(git_diff(V, "GIT binary patch"))
+
+
 # -- applying, inside the repository that bit SLH-DSA-128 H3 -----------------
 
 def _git(cwd, *args):
@@ -154,6 +269,63 @@ def test_a_patch_lands_in_a_tree_nested_inside_another_repository(tmp_path):
              "@@ -1 +1 @@\n-fn a() {}\n+fn a() { 1 }\n")
     assert cairo.apply_patch(tree, patch) is None
     assert (tree / "src" / "a.cairo").read_text() == "fn a() { 1 }\n"
+
+
+def test_what_git_writes_for_added_and_edited_files_passes_and_lands(tmp_path):
+    """`git diff` and `git format-patch`, of the edits a candidate makes."""
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    _git(repo, "init", "-q")
+    for name, text in (("a", "one\n-- two\n\nthree\n"), ("my file", "one\n"),
+                       ("crlf", "one\r\ntwo\r\n"), ("mode", "one\n")):
+        (repo / "src" / f"{name}.cairo").write_bytes(text.encode())
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    after = {"a": "one\n\nthree\n++ four", "my file": "two\n", "crlf": "one\r\n2\r\n",
+             "mode": "two\n", "new": "new\n", "empty": ""}
+    for name, text in after.items():
+        (repo / "src" / f"{name}.cairo").write_bytes(text.encode())
+    (repo / "src" / "mode.cairo").chmod(0o755)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "Verify: new rounds\n\nindex the table once")
+
+    for i, cmd in enumerate((["diff", "HEAD~1", "HEAD"],
+                             ["format-patch", "--stdout", "HEAD~1"])):
+        patch = subprocess.run(["git", *cmd], cwd=repo, check=True,
+                               capture_output=True).stdout.decode()
+        assert "\n--- two\n" in patch and "\n+++ four\n" in patch
+        assert cairo.check_patch(patch, ["src/*"], ["src/verifier/*"]) is None
+        assert sorted(cairo.touched(patch)) == sorted(f"src/{n}.cairo" for n in after)
+        tree = cairo.export(repo, "HEAD~1", tmp_path / f"tree{i}")
+        assert cairo.apply_patch(tree, patch) is None
+        assert {p.stem: p.read_bytes().decode() for p in (tree / "src").iterdir()} == after
+
+
+def test_an_edit_lands_only_under_the_name_the_tree_has(tmp_path, monkeypatch):
+    """macOS applies an edit of src/A.cairo to src/a.cairo and renames it; Linux
+    has no such file. Neither is the patch applied."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.cairo").write_text("old\n")
+    assert cairo.apply_patch(tmp_path, headers("a/src/A.cairo", "b/src/A.cairo"))
+    assert [p.name for p in (tmp_path / "src").iterdir()] == ["a.cairo"]
+    assert (tmp_path / "src" / "a.cairo").read_text() == "old\n"
+
+    # The same on a disk that tells the two apart: it opens a name it does not list.
+    listdir = cairo.os.listdir
+    monkeypatch.setattr(cairo.os, "listdir", lambda d: [
+        name.replace("a.cairo", "A.cairo") for name in listdir(d)])
+    assert "another spelling" in cairo.apply_patch(
+        tmp_path, headers("a/src/a.cairo", "b/src/a.cairo"))
+    assert (tmp_path / "src" / "a.cairo").read_text() == "old\n"
+
+
+def test_an_added_file_does_not_take_the_place_of_a_file_named_dev_null(tmp_path):
+    (tmp_path / "dev").mkdir()
+    (tmp_path / "dev" / "null").write_text("old\n")
+    patch = git_diff("src/n.cairo") + headers("/dev/null", "b/src/n.cairo")
+    assert cairo.check_patch(patch, ["src/*"]) is None
+    assert "dev/null" in cairo.apply_patch(tmp_path, patch)
+    assert (tmp_path / "dev" / "null").read_text() == "old\n"
 
 
 def test_a_patch_that_does_not_apply_says_so(tmp_path):

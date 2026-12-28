@@ -13,7 +13,8 @@ it. What is here, and the incident each piece exists for:
 * `parse_snforge` -- refuses a log whose `[PASS]`/`[FAIL]` lines do not add up
   to snforge's own `Tests:` summary. A regex that stops matching after a format
   change returns fewer rows, not an error.
-* `check_patch` -- the hosted submit rules as far as a diff shows them.
+* `check_patch` -- the hosted submit rules as far as a diff shows them. A header
+  it does not fully understand is a refusal: `git apply` may understand it.
 * `apply_patch` -- `git apply` inside an enclosing repository resolves paths
   from that repository's root and silently skips every file (SLH-DSA-128 H3),
   so discovery is fenced off and the result is proven by a reverse check.
@@ -33,8 +34,9 @@ import json
 import os
 import re
 import subprocess
+import unicodedata
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 KIT = "cairo"
 
@@ -147,14 +149,123 @@ def _matches(path: str, patterns) -> bool:
     return any(fnmatch.fnmatchcase(path, p) for p in patterns)
 
 
+#: Characters HFS+ leaves out when it compares names.
+_IGNORED_IN_NAMES = dict.fromkeys(
+    [*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF])
+
+
+def _spelling(path: str) -> str:
+    """Equal for any two spellings of a path that a disk may open as one file:
+    macOS disks ignore case and Unicode composition. Composed, so that a `?` in
+    a glob still stands for one accented letter."""
+    path = unicodedata.normalize("NFD", path.translate(_IGNORED_IN_NAMES))
+    return unicodedata.normalize("NFC", path.casefold())
+
+
+# The headers `git diff` writes for an added or edited text file, and those of a
+# plain `diff -u` between a/ and b/. git quotes a name with a control character,
+# a quote or a backslash, so an unquoted one has none of them.
+_NAME = r'[^\x00-\x1f\x7f"\\]+'
+_TIME = (r"(?:\t(?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
+         r"(?: [+-][0-9]{4})?)?)?")
+_GIT_HEADER = re.compile(rf"diff --git a/({_NAME}) b/\1")
+_GIT_DETAIL = re.compile(r"(?:new file|old|new) mode 100(?:644|755)"
+                         r"|index [0-9a-f]+\.\.[0-9a-f]+(?: 100(?:644|755))?")
+_OLD_FILE = re.compile(rf"--- (?:a/({_NAME})|/dev/null){_TIME}")
+_NEW_FILE = re.compile(rf"\+\+\+ b/({_NAME}){_TIME}")
+_HUNK = re.compile(r"@@ -[0-9]+(?:,([0-9]{1,9}))? \+[0-9]+(?:,([0-9]{1,9}))? @@")
+_REMOVAL = re.compile(r"deleted file mode |rename (?:from|to|old|new) |\+\+\+ /dev/null")
+# git reads a file dated to the epoch as one that does not exist.
+_EPOCH = re.compile(r"\t(?:1969-12-31|1970-01-01) ")
+# What may not stand where only prose may: git skips a commit message or a mail
+# signature there, and so does the kit.
+_STRAY = re.compile(r"diff --|--- |\+\+\+ |@@|GIT binary patch|Binary files |Files .* differ$"
+                    r"|(?:old|new|new file) mode |copy (?:from|to) "
+                    r"|(?:dis)?similarity index |index [0-9a-f]+[.,]")
+
+
+def _parse(patch: str) -> tuple[list[str], list[str]]:
+    """The paths a patch names and the lines it adds, read as `git apply`
+    reads them: by line feeds only, and by each hunk's own line counts, so a
+    removed `-- x` is not a header. Raises KitError on any header that is not
+    an addition or an edit of one text file under one name."""
+    lines = patch.split("\n")
+    if not lines[-1]:
+        lines.pop()
+    paths: list[str] = []
+    added: list[str] = []
+    at = 0
+
+    def line() -> str:
+        return lines[at] if at < len(lines) else ""
+
+    def refuse(why: str):
+        if _REMOVAL.match(line()):
+            why = "patch deletes or renames a file"
+        raise KitError(f"{why} (patch line {at + 1}: {line()[:200]!r})")
+
+    while at < len(lines):
+        names = set()
+        in_git = line().startswith("diff --git ")
+        if in_git:
+            header = _GIT_HEADER.fullmatch(line())
+            if not header:
+                if any(_REMOVAL.match(later) for later in lines[at + 1:at + 5]):
+                    refuse("patch deletes or renames a file")
+                refuse("not a header for one plainly named file")
+            names.add(header.group(1))
+            at += 1
+            while _GIT_DETAIL.fullmatch(line()):
+                at += 1
+        elif not line().startswith("--- "):
+            if _STRAY.match(line()) or _REMOVAL.match(line()):
+                refuse("not a file header this check understands")
+            at += 1
+            continue
+        if line().startswith("--- "):
+            old = _OLD_FILE.fullmatch(line())
+            if not old:
+                refuse("not a file header this check understands")
+            at += 1
+            new = _NEW_FILE.fullmatch(line())
+            if not new:
+                refuse("not a file header this check understands")
+            if _EPOCH.search(line()):
+                refuse("patch deletes or renames a file")
+            names |= {name for name in (old.group(1), new.group(1)) if name}
+            if len(names) > 1:
+                refuse(f"one file header names {sorted(names)}")
+            # Without a `diff --git` line git takes a date after a space, too,
+            # as no part of the name.
+            if not in_git and " " in new.group(1):
+                refuse("a name with a space needs a `diff --git` header")
+            at += 1
+            if not _HUNK.match(line()):
+                refuse("a file header with no hunk")
+        paths += names
+        while _HUNK.match(line()):
+            left = [int(count or 1) for count in _HUNK.match(line()).groups()]
+            at += 1
+            while any(left):
+                mark = line()[:1]
+                if at == len(lines) or mark not in ("", " ", "-", "+", "\\"):
+                    refuse("a hunk that ends before its line counts")
+                left[0] -= mark in ("", " ", "-")
+                left[1] -= mark in ("", " ", "+")
+                if min(left) < 0:
+                    refuse("a hunk that does not match its line counts")
+                if mark == "+":
+                    added.append(line()[1:])
+                at += 1
+            if line().startswith("\\ "):
+                at += 1
+    return list(dict.fromkeys(paths)), added
+
+
 def touched(patch: str) -> list[str]:
-    """Every path a unified diff names on either side, /dev/null aside."""
-    out = []
-    for a, b in re.findall(r"^--- (?:a/)?(\S+)|^\+\+\+ (?:b/)?(\S+)", patch, re.M):
-        path = a or b
-        if path != "/dev/null" and path not in out:
-            out.append(path)
-    return out
+    """Every path the patch names, so every path it changes. Raises KitError
+    where that cannot be said: a caller never compares a list missing one."""
+    return _parse(patch)[0]
 
 
 def check_patch(patch: str, surface, forbidden=(),
@@ -164,22 +275,36 @@ def check_patch(patch: str, surface, forbidden=(),
     `surface` and `forbidden` are fnmatch globs over repository paths, where
     `*` also crosses `/`: `crates/x/src/*.cairo` is every Cairo file under it.
     Files may be added and edited, never deleted or renamed, and no `cfg`
-    attribute other than `cfg(test)` may be added."""
+    attribute other than `cfg(test)` may be added.
+
+    None means `apply_patch` changes only files on the surface, none of them
+    forbidden, on any disk. So `forbidden` also covers the spellings macOS opens
+    as the same file, and is not asked of the disk: a patch gets one answer on
+    Linux and macOS. The surface matches as written."""
     size = len(patch.encode())
     if size > max_bytes:
         return f"patch is {size} bytes > {max_bytes}"
-    if re.search(r"^(deleted file mode|rename from|\+\+\+ /dev/null)", patch, re.M):
-        return "patch deletes or renames a file"
-    for path in touched(patch):
-        parts = PurePosixPath(path).parts
+    try:
+        paths, added = _parse(patch)
+    except KitError as exc:
+        return str(exc)
+    spelled: dict[str, str] = {}
+    for path in paths:
+        parts = path.split("/")
         if path.startswith("/") or ".." in parts:
             return f"{path} escapes the repository"
-        if _matches(path, forbidden) or not _matches(path, surface):
+        # macOS opens `x/..namedfork/rsrc` as a second stream of the file x.
+        if "" in parts or "." in parts or "..namedfork" in _spelling(path).split("/"):
+            return f"{path} is not a plain repository path"
+        if (_matches(path, forbidden) or not _matches(path, surface)
+                or _matches(_spelling(path), [_spelling(p) for p in forbidden])):
             return f"{path} is outside the edit surface {list(surface)}"
-    for line in patch.splitlines():
-        if (line.startswith("+") and not line.startswith("+++")
-                and re.search(r"#\[cfg\((?!test\))", line)):
-            return f"cfg other than cfg(test): {line[1:].strip()}"
+        other = spelled.setdefault(_spelling(path), path)
+        if other != path:
+            return f"{other} and {path} are one file on macOS and two on Linux"
+    for line in added:
+        if re.search(r"#\[cfg\((?!test\))", line):
+            return f"cfg other than cfg(test): {line.strip()}"
     return None
 
 
@@ -194,6 +319,17 @@ def export(repo, commit: str, dest) -> Path:
     return dest
 
 
+def _respelled(tree: Path, path: str) -> bool:
+    """Whether this disk opens `path` under a name spelled another way."""
+    for part in path.split("/"):
+        if not os.path.lexists(tree / part):
+            return False
+        if part not in os.listdir(tree):
+            return True
+        tree = tree / part
+    return False
+
+
 def apply_patch(tree, patch: str) -> str | None:
     """Apply `patch` in `tree`. Returns an error, or None once the patch is
     proven applied. An empty patch is the unchanged baseline."""
@@ -203,6 +339,19 @@ def apply_patch(tree, patch: str) -> str | None:
     # A tree inside another repository: git apply resolves the patch from
     # that repository's root and skips every file without an error (H3).
     env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(tree.resolve().parent)}
+    # Without a `new file mode` line git reads `--- /dev/null` as the tree's own
+    # dev/null, and moves that file to the new name.
+    if (tree / "dev" / "null").exists() and re.search(r"^--- /dev/null", patch, re.M):
+        return "the tree has a file dev/null, which git takes `--- /dev/null` to mean"
+    # On macOS an edit of src/A.cairo lands in src/a.cairo and renames it; on
+    # Linux it fails. The paths are git's own reading; a patch it cannot read
+    # lists none and fails below.
+    listed = subprocess.run(["git", "apply", "--numstat", "-z", "-"], cwd=tree,
+                            input=patch.encode(), capture_output=True, env=env)
+    for row in listed.stdout.split(b"\0")[:-1]:
+        path = os.fsdecode(row.split(b"\t", 2)[2])
+        if _respelled(tree, path):
+            return f"{path} is another spelling of a path that is in the tree"
     done = subprocess.run(["git", "apply", "--whitespace=nowarn", "-"], cwd=tree,
                           input=patch, text=True, capture_output=True, env=env)
     if done.returncode:
