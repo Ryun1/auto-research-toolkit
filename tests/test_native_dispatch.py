@@ -151,10 +151,12 @@ def _assigned_assignment(coordinator):
     return identity, workspace
 
 
-@pytest.mark.parametrize("private", [".cache/entries-1.sqlite3", ".locks/Q2.lock"])
+@pytest.mark.parametrize("private", [".cache/entries-1.sqlite3", ".locks/Q2.lock", ".CACHE/entries-1.sqlite3",
+                                     "ENTRIES/Q9.yaml"])
 def test_a_completion_never_lands_in_the_stores_own_directories(coordinator, private):
     """A findings lane over all of `state/` let a completion hand back a parse
-    cache the coordinator would then read as the record."""
+    cache the coordinator would then read as the record, and on a disk that
+    ignores case `.CACHE` or `ENTRIES` still did."""
     from autoresearch.errors import AutoresearchError
     from autoresearch.lanes import Lanes
     config = coordinator.config

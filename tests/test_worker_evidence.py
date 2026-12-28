@@ -149,12 +149,14 @@ def test_unsafe_evidence_is_retained_not_published(sandbox, store, failure):
     assert iteration.runs == 1
 
 
-@pytest.mark.parametrize("private", [".cache/entries-1.sqlite3", ".locks/Q2.lock"])
+@pytest.mark.parametrize("private", [".cache/entries-1.sqlite3", ".locks/Q2.lock", ".CACHE/entries-1.sqlite3",
+                                     "ENTRIES/Q9.yaml"])
 @pytest.mark.parametrize("route", ["output", "memo"])
 def test_no_worker_output_lands_in_the_stores_own_directories(
         sandbox, store, route, private):
     """A findings lane over all of `state/` let a worker hand back a parse
-    cache the coordinator would then read as the record."""
+    cache the coordinator would then read as the record, and on a disk that
+    ignores case `.CACHE` or `ENTRIES` still did."""
     sandbox.lanes = Lanes("^(data/runs|inbox|state)/")
     name = f"state/{private}"
 
