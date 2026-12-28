@@ -519,6 +519,10 @@ def checkpoint(config, attempt_id, session, note, *, confirm_inactive=False):
         return row
 
 
+#: How often `execute` re-reads the claim while its command runs.
+CLAIM_RECHECK_SECONDS = 1.0
+
+
 def _terminate(proc):
     if proc is None or proc.poll() is not None:
         return
@@ -559,11 +563,23 @@ def execute(config, entry_id, session, seconds, command, token=None):
                 row.update(status="running", pid=proc.pid, started=now())
                 save(config, row)
             deadline = time.monotonic() + min(remaining, row["timeout_seconds"])
+            recheck = time.monotonic() + CLAIM_RECHECK_SECONDS
             while proc.poll() is None:
-                live_claim(config, row)
+                now_ = time.monotonic()
+                # Parsing the entry costs CPU on the machine being measured, so
+                # the claim is read far less often than the process is polled.
+                # Always at the deadline: an exhausted claim ceiling is a
+                # refusal, not a timeout.
+                if now_ >= recheck or now_ >= deadline:
+                    live_claim(config, row)
+                    recheck = now_ + CLAIM_RECHECK_SECONDS
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(command, row["timeout_seconds"])
                 time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+            # A claim lost since the last re-check must not settle as completed
+            # just because the command ended first. Identity only: a command
+            # that finished is not refused for the time it took.
+            live_claim(config, row, check_time=False)
         run_ids = receipt()
         return settle(config, row["id"], session, "completed" if proc.returncode == 0 else "failed",
                       run_ids=run_ids, consumed=max(1, len(run_ids)), returncode=proc.returncode)
