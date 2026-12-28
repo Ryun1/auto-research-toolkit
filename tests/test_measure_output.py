@@ -7,6 +7,8 @@ pass/fail against the target. The first real domain hit this on day one
 """
 import json
 
+import pytest
+
 from autoresearch import cli
 
 MEASURE = """\
@@ -92,3 +94,95 @@ def test_measure_keeps_a_claim_token_placed_after_domain_flags():
         args = cli.build_parser().parse_args(cli._measure_passthrough(argv))
         assert args.rest[-2:] == ["--claim-token", "T"], argv
         assert args.claim_token != "T", argv
+
+
+def _failing_measure(sandbox, capsys, body, *flags):
+    """Run `ar measure` on a script that ends in exit 1; return what it said,
+    having checked that it recorded nothing."""
+    measure = sandbox.paths.root / "bin" / "measure"
+    measure.write_text("#!/usr/bin/env python3\nimport json, sys\n"
+                       + body + "\nsys.exit(1)\n")
+    measure.chmod(0o755)
+    before = {p: p.read_text() for p in sandbox.paths.runs.glob("*.jsonl")}
+    assert cli.main(["--domain", str(sandbox.paths.root), "measure", *flags]) != 0
+    assert {p: p.read_text() for p in sandbox.paths.runs.glob("*.jsonl")} == before
+    return capsys.readouterr().err
+
+
+def test_a_failed_measure_shows_the_row_it_printed(sandbox, capsys):
+    """starks H14: an `invalid` row on stdout with exit 1 printed
+    `measure failed (1) entry=C103 : ` and nothing else."""
+    err = _failing_measure(
+        sandbox, capsys,
+        "print('building')\n"
+        "print(json.dumps({'status': 'invalid', 'notes': 'no theorem Bound.main'}))",
+        "--entry", "C103")
+    assert ("measure failed (1) entry=C103: "
+            "status invalid: no theorem Bound.main\n") in err, err
+
+
+def test_a_failed_measure_shows_plain_stdout_from_its_end(sandbox, capsys):
+    err = _failing_measure(
+        sandbox, capsys, "print('early ' + 'x' * 600 + ' lake: build failed')")
+    assert "measure failed (1): x" in err, err
+    assert "lake: build failed" in err
+    assert "early" not in err
+
+
+def test_a_failed_measure_with_only_stderr_reads_as_before(sandbox, capsys):
+    err = _failing_measure(sandbox, capsys, "sys.stderr.write('boom\\n')")
+    assert "measure failed (1): boom\n" in err, err
+
+
+def test_a_failed_measure_shows_stdout_then_stderr(sandbox, capsys):
+    err = _failing_measure(
+        sandbox, capsys,
+        "print(json.dumps({'status': 'invalid', 'notes': ['a', 'b']}))\n"
+        "sys.stderr.write('Traceback: boom\\n')")
+    assert ("measure failed (1): status invalid: ['a', 'b']\n"
+            "Traceback: boom\n") in err, err
+
+
+def test_a_silent_measure_failure_says_so(sandbox, capsys):
+    err = _failing_measure(sandbox, capsys, "pass")
+    assert "measure failed (1): no output on stdout or stderr\n" in err, err
+
+
+@pytest.mark.parametrize("line", ["[1, 2]", "42", '{"ops": 1}'])
+def test_a_last_line_that_is_not_a_row_is_shown_as_text(sandbox, capsys, line):
+    err = _failing_measure(sandbox, capsys, f"print({line!r})")
+    assert f"measure failed (1): {line}\n" in err, err
+
+
+def test_a_long_note_is_cut(sandbox, capsys):
+    err = _failing_measure(
+        sandbox, capsys,
+        "print(json.dumps({'status': 'invalid', 'notes': 'n' * 600}))")
+    assert "status invalid: " + "n" * 500 + "\n" in err, err
+
+
+def test_a_failed_measure_shows_stdout_that_is_not_utf8(sandbox, capsys):
+    """A build log with a stray byte raised UnicodeDecodeError here, losing
+    the reason along with it."""
+    err = _failing_measure(
+        sandbox, capsys, r"sys.stdout.buffer.write(b'bad \xca\xfe bytes\n')")
+    assert "measure failed (1): bad \ufffd\ufffd bytes\n" in err, err
+
+
+def test_stderr_that_is_not_utf8_does_not_cost_a_good_row(sandbox):
+    measure = sandbox.paths.root / "bin" / "measure"
+    measure.write_text("#!/usr/bin/env python3\n" + MEASURE
+                       + r"sys.stderr.buffer.write(b'warn \xca\xfe\n')" + "\n")
+    measure.chmod(0o755)
+    assert cli.main(["--domain", str(sandbox.paths.root), "measure"]) == 0
+    assert any('"fmt0701"' in p.read_text()
+               for p in sandbox.paths.runs.glob("*.jsonl"))
+
+
+@pytest.mark.parametrize("row,said", [
+    ({"notes": "no theorem Bound.main"}, "no theorem Bound.main"),
+    ({"status": "invalid"}, "status invalid"),
+])
+def test_a_row_with_one_of_status_and_notes_shows_that_one(sandbox, capsys, row, said):
+    err = _failing_measure(sandbox, capsys, f"print(json.dumps({row!r}))")
+    assert f"measure failed (1): {said}\n" in err, err
