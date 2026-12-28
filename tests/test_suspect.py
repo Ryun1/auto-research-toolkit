@@ -343,6 +343,94 @@ def test_the_scan_reads_paths_whatever_the_users_diff_prefix(sandbox, store, cap
     assert ("evaluator", "bin/measure") in {(h.kind, h.path) for h in hunks}
 
 
+# -- bytes that are not UTF-8 (starks H13) -----------------------------------
+
+#: No NUL byte, so git calls it text and prints it in the diff.
+NOT_UTF8 = b"\xca\xfe\xff\xd8binary\n"
+
+
+def test_an_untracked_file_of_any_bytes_is_still_a_readable_diff(sandbox):
+    _commit(sandbox.paths.root)
+    (sandbox.paths.root / "blob.bin").write_bytes(NOT_UTF8)
+    diff = tamper.diff_of(sandbox.paths.root)
+    assert "binary" in diff and diff.encode("utf-8")
+
+
+def test_a_tracked_file_of_any_bytes_is_still_a_readable_diff(sandbox):
+    (sandbox.paths.root / "blob.bin").write_bytes(b"plain\n")
+    _commit(sandbox.paths.root)
+    (sandbox.paths.root / "blob.bin").write_bytes(NOT_UTF8)
+    diff = tamper.diff_of(sandbox.paths.root)
+    assert "binary" in diff and diff.encode("utf-8")
+
+
+def test_an_undecodable_file_does_not_hide_the_next_one(sandbox):
+    _commit(sandbox.paths.root)
+    (sandbox.paths.root / "a.bin").write_bytes(b"x\x0cy\rz\xca\n")
+    (sandbox.paths.root / "b.py").write_text("import time\ntime.time = lambda: 0\n")
+    hunks = tamper.scan_tree(sandbox, sandbox.paths.root)
+    assert ("monkeypatch", "b.py", 2) in {(h.kind, h.path, h.line) for h in hunks}
+
+
+def test_only_a_newline_ends_a_diff_line(sandbox):
+    """A lone `\\r` read as a line break turned the rest of an added line into
+    a hunk header, whose counts then swallowed the next file's header."""
+    _commit(sandbox.paths.root)
+    (sandbox.paths.root / "a.txt").write_bytes(b"x\r@@ -0,0 +1,99 @@\n")
+    (sandbox.paths.root / "b.py").write_text("import time\ntime.time = lambda: 0\n")
+    hunks = tamper.scan_tree(sandbox, sandbox.paths.root)
+    assert ("monkeypatch", "b.py", 2) in {(h.kind, h.path, h.line) for h in hunks}
+
+
+def test_an_untracked_name_holding_a_line_separator_is_scanned(sandbox):
+    _commit(sandbox.paths.root)
+    name = "a\u2028b.py"
+    (sandbox.paths.root / name).write_text("import time\ntime.time = lambda: 0\n")
+    hunks = tamper.scan_tree(sandbox, sandbox.paths.root)
+    assert ("monkeypatch", name, 2) in {(h.kind, h.path, h.line) for h in hunks}
+
+
+def test_a_crlf_files_hunk_text_carries_no_carriage_return(sandbox):
+    _commit(sandbox.paths.root)
+    (sandbox.paths.root / "b.py").write_bytes(
+        b"import time\r\ntime.time = lambda: 0\r\n")
+    hunks = tamper.scan_tree(sandbox, sandbox.paths.root)
+    assert "time.time = lambda: 0" in {h.text for h in hunks}
+
+
+def test_a_listed_hunk_is_one_visible_line():
+    """A lone `\r` or an escape sequence would let the code a hunk flags be
+    overwritten on the terminal it is listed on."""
+    hunk = tamper.Hunk("monkeypatch", "a\nb.py", 2,
+                       "time.time = µ  # evil\rharmless \x1b[2K line")
+    assert str(hunk) == ("monkeypatch  a\\nb.py:2  "
+                         "time.time = µ  # evil\\rharmless \\x1b[2K line")
+    assert "\r" in hunk.text and "\n" in hunk.path     # stored as found
+
+
+@pytest.mark.parametrize("name", ["-dash.py", "--output=pwned"])
+def test_an_untracked_name_like_an_option_is_scanned_not_obeyed(sandbox, name):
+    _commit(sandbox.paths.root)
+    (sandbox.paths.root / name).write_text("import time\ntime.time = 4\n")
+    hunks = tamper.scan_tree(sandbox, sandbox.paths.root)
+    assert ("monkeypatch", name, 2) in {(h.kind, h.path, h.line) for h in hunks}
+    assert not (sandbox.paths.root / "pwned").exists()
+
+
+def test_a_confirmed_close_survives_an_undecodable_file(sandbox, store, capsys):
+    _commit(sandbox.paths.root)
+    make_entry(store, "Q1")
+    root = str(sandbox.paths.root)
+    assert cli.main(["--domain", root, "--session", "w", "claim", "Q1",
+                     "--why", "t"]) == 0
+    (sandbox.paths.root / "inbox/q1.md").write_text("memo")
+    (sandbox.paths.root / "inbox/blob.bin").write_bytes(NOT_UTF8)
+    assert cli.main(["--domain", root, "--session", "w", "close", "Q1",
+                     "confirmed", "--memo", "inbox/q1.md", "--summary", "fast",
+                     "--why", "done"]) == 0
+    assert store.load("Q1").status == "confirmed"
+
+
 # -- #47 --------------------------------------------------------------------
 
 def test_a_declared_first_step_cap_holds_an_implausible_first_win(store):
