@@ -135,10 +135,14 @@ def test_a_wedged_backend_is_killed_and_names_the_failure(sandbox, monkeypatch,
                        match=r"timed out after 1s.*attempt failed"):
         brain.ask("scout", "[]")
     assert time.monotonic() - started < 60, "the ask returned, it did not hang"
-    # The kill is by process group: the grandchild is gone with it.
+    # The kill is by process group: the grandchild is gone with it. Its parent
+    # died too, so init reaps it, and until then its pid still answers.
     grandchild = int(pid_file.read_text())
+    deadline = time.monotonic() + 10
     with pytest.raises(ProcessLookupError):
-        os.kill(grandchild, 0)
+        while time.monotonic() < deadline:
+            os.kill(grandchild, 0)
+            time.sleep(0.05)
 
 
 def test_timeout_stderr_travels_with_the_timeout_error(sandbox):
