@@ -74,6 +74,9 @@ class Target:
     moving: bool = False
     refresh_seconds: float = 3600.0
     _held: Reading | None = dataclasses.field(default=None, repr=False)
+    #: the reading behind the number `resolve` last gave, from the probe or the
+    #: store; None when it had no key to be known by. `resolve` never serves it.
+    last: Reading | None = dataclasses.field(default=None, repr=False)
 
     def __post_init__(self):
         if (self.value is None) == (self.source is None):
@@ -102,18 +105,36 @@ class Target:
         if fresh:
             # The newer of the two, so a long-running loop or `ar ui` follows
             # a probe the board made after its own.
-            return max(fresh, key=lambda r: r.at).value
+            self.last = max(fresh, key=lambda r: r.at)
+            return self.last.value
         if probe is None:
             raise GoalError(
                 f"target source {self.source!r} needs a probe and none was given")
         value = float(probe(self.source))
+        self.last = None
         if key is not None and math.isfinite(value):
             # Key and time are from before the probe ran: a script edited or a
             # frontier moved meanwhile makes the reading stale, never fresher.
-            self._held = Reading(key, value, now)
+            self._held = self.last = Reading(key, value, now)
             if store is not None:
                 store.save(self._held)
         return value
+
+    def last_known(self, store, oriented: Reading | None,
+                   began: float) -> Reading | None:
+        """The newest reading under the key that holds now, for the loop's stop
+        decision when its probe has just failed. Every other reader asks
+        `resolve`, which refuses instead.
+
+        `refresh_seconds` does not bound it, but the iteration does: it is no
+        older than `oriented`, the reading orient took, when that has the same
+        key, and otherwise no older than `began`. Without that bound a target
+        stored weeks ago stood for a probe that never answered."""
+        key, now = store.key(self.source), time.time()
+        since = oriented.at if oriented is not None and oriented.key == key else began
+        known = [r for r in (self._held, self.last, store.load())
+                 if r is not None and r.key == key and since <= r.at <= now]
+        return max(known, key=lambda r: r.at, default=None)
 
 
 @dataclass

@@ -53,6 +53,7 @@ from .. import budget as budget_mod
 from .. import challenge as challenge_mod
 from .. import defects as defects_mod
 from .. import entries as entries_mod
+from .. import epochs as epochs_mod
 from .. import hardware as hw
 from .. import rank as rank_mod
 from .. import runs as runs_mod
@@ -65,6 +66,14 @@ from ..holdout import files as holdout_files
 from ..target_store import TargetStore
 from ..workspaces import Pool
 from .brain import Role, cost_value
+
+#: How often one stop decision is read before an epoch that keeps moving, or
+#: that cannot be read, leaves it without a target.
+STOP_READS = 3
+
+#: What a record says between the end of its work and the end of its decision,
+#: and for good when the process ended there.
+UNDECIDED = "the stop decision was not reached: it is still being read, or was interrupted"
 
 
 def _iso() -> str:
@@ -130,6 +139,9 @@ class Iteration:
     stop: str = "running"
     stop_detail: str = ""
     objective: float | None = None
+    #: the target the stop decision used, once it is taken; what orient read
+    #: before it stays in the orient phase's detail, and `stop_detail` names
+    #: both when they differ
     target: float | None = None
     cost_usd: float | None = 0.0
     #: "iteration" for a full pass of the loop; "out-of-band" for a single phase
@@ -240,6 +252,11 @@ class Coordinator:
         self.store = Store(config.paths.entries)
         self.claims = Claims(self.store, config, session)
         self.probe_target = probe_target
+        #: the epoch orient resolved its target in, None when it was unreadable,
+        #: the reading that target is, None when it has no key, and when orient
+        #: began: what bounds the stop decision's fallback
+        self._oriented_epoch = self._oriented_reading = None
+        self._oriented_at = 0.0
         #: the challenge block for the briefs that route on it; loaded from
         #: the cache in orient, never fetched here
         self._challenge = None
@@ -290,23 +307,26 @@ class Coordinator:
                 detail.append(f"target probe failed: {exc}")
             return None
 
-    def _best(self):
-        """`(objective, record)` for the best measurement on disk, or None.
+    def _best(self, rows=None):
+        """`(objective, record)` for the best measurement on disk, or None;
+        `rows` are the epoch's, when the caller already read them.
 
         Scaffold rows are the frontier's business here too: a loop that stopped
         on a wiring check's number would record a win nobody earned, on the one
         screen the record exists to keep honest (sig.golf H4)."""
         best, _excluded = runs_mod.frontier(
-            self.store, self._epoch_rows(), self.config.goal)
+            self.store, self._epoch_rows() if rows is None else rows,
+            self.config.goal)
         return best
 
-    def _holdout(self, best, target):
+    def _holdout(self, best, target, epoch):
         """`(reason, passed)` from the holdout (#38), consulted only when a
         win is on the table: the best meets the target, or the domain opted
         into a check at every promotion. Cached per config and epoch, so a
-        win held across iterations costs one consultation."""
+        win held across iterations costs one consultation. Never without a
+        target: nothing passes against none, so the peek would only be spent."""
         from .. import holdout
-        if not holdout.declared(self.config) or best is None:
+        if not holdout.declared(self.config) or best is None or target is None:
             return None, False
         try:
             met = self.config.goal.is_met(best[1].metrics, target)
@@ -314,14 +334,119 @@ class Coordinator:
             met = False
         if not (met or self.config.holdout.on_promotion):
             return None, False
-        return holdout.stop_reason(self.config, best, target, session=self.session)
+        return holdout.stop_reason(self.config, best, target,
+                                   session=self.session, epoch=epoch)
 
-    def _epoch_rows(self):
-        """The current epoch's rows (#40): a row measured by a superseded
-        evaluator or benchmark is a number from another instrument."""
-        from .. import epochs as epochs_mod
+    def _epoch_rows(self, epoch=None):
+        """The current epoch's rows (#40), or `epoch`'s: a row measured by a
+        superseded evaluator or benchmark is a number from another instrument."""
         return epochs_mod.current_rows(
-            self.config, runs_mod.read_all(self.config.paths.runs))
+            self.config, runs_mod.read_all(self.config.paths.runs), current=epoch)
+
+    def _epoch_now(self):
+        """The epoch at this moment, past the minute's memo, or None when it
+        cannot be read.
+
+        A target that is probed moves with the benchmark, so no last known
+        revision stands in for one that cannot be read. A fixed number belongs
+        to no epoch, and keeps the fallback every other read has (#46)."""
+        key = epochs_mod.known_key(self.config, fresh=True)
+        if key is None and (self.probe_target is None
+                            or self.config.goal.target.source is None):
+            key = self._last_known_epoch()
+        return key
+
+    def _last_known_epoch(self):
+        try:
+            return epochs_mod.current_key(self.config)
+        except Exception:            # the command is domain input
+            return None
+
+    def _stop_target(self, it, epoch):
+        """`(target, note)` for a decision taken in `epoch`.
+
+        Resolved again, not carried over from orient: a target that moved since
+        is the one to beat. `refresh_seconds` still says when the probe runs.
+        When it fails, a reading of this epoch at least as new as orient's
+        stands -- a board may have stored one since -- or, when orient has none
+        for this epoch, one read since the iteration began. Failing that,
+        orient's target stands in the epoch it was read in, and otherwise there
+        is none: an older number, or another epoch's, is the false goal-met."""
+        failed = []
+        target = self._target(failed)
+        if not failed or self.probe_target is None:
+            return target, ""
+        try:
+            known = self.config.goal.target.last_known(
+                TargetStore(self.config), self._oriented_reading, self._oriented_at)
+        except Exception:            # the probe's script is domain input
+            known = None
+        if known is not None:
+            at = dt.datetime.fromtimestamp(known.at, dt.UTC).isoformat(timespec="seconds")
+            return known.value, (f"{failed[0]}; the newest reading of this epoch "
+                                 f"stands: {known.value}, read {at}")
+        if it.target is None:
+            return None, failed[0]
+        if epoch == self._oriented_epoch:
+            return it.target, (f"{failed[0]}; the epoch has not moved, so "
+                               f"orient's target {it.target} stands")
+        return None, (f"{failed[0]}; orient's target {it.target} was not read in "
+                      "this epoch, so there is no target and no goal-met")
+
+    def _decide(self, it):
+        """`(best, target, decision, note)`: whether the campaign ends, read
+        from one epoch.
+
+        The best, the confirming rows, the holdout verdict and the target are
+        separate reads, and a probe or a holdout run can take minutes. So the
+        epoch is read before and after them, and when it moved all of them are
+        read again. One that will not hold still, or cannot be read, leaves no
+        target: a win is never declared on it, and `note` says why. The budget
+        and yield exits need no epoch and are decided either way.
+
+        Two limits are accepted. An epoch that moves away and back between the
+        two reads is not seen. And each time it is read again, a win on the
+        table may spend another of the holdout's `max_consults`."""
+        exits = {"verdicts_per_iteration": [i.confirmed for i in self.history
+                                            if i.kind == "iteration"] + [it.confirmed],
+                 "budgets": [self.domain_budget]}
+        for _ in range(STOP_READS):
+            epoch = after = self._epoch_now()
+            if epoch is None:
+                continue
+            rows = self._epoch_rows(epoch)
+            best = self._best(rows)
+            target, note = self._stop_target(it, epoch)
+            holdout_reason, holdout_passed = self._holdout(best, target, epoch)
+            decision = budget_mod.should_stop(
+                self.config,
+                measurements=best[1].metrics if best else None,
+                target=target,
+                unmet_required_gates=self._unmet_required_gates(best),
+                # A passing holdout is the strongest second measurement there is:
+                # data the search never saw (#38).
+                independent_confirmation=holdout_passed
+                or budget_mod.independent_confirmation(
+                    self.config.goal, best, runs_mod.confirmation_rows(
+                        self.store, rows, self.config.goal), target),
+                holdout=holdout_reason,
+                **exits)
+            after = self._epoch_now()
+            if after == epoch:
+                break
+        else:
+            last = self._last_known_epoch()
+            best = self._best(self._epoch_rows(last)) if last else None
+            target = None
+            note = ("the measurement epoch "
+                    + ("cannot be read" if after is None
+                       else "moved every time the decision was read")
+                    + ", so there is no target and no goal-met")
+            decision = budget_mod.should_stop(self.config, **exits)
+        # By their text, because a NaN differs from itself.
+        if not note and str(target) != str(it.target):
+            note = f"target {target} at the stop decision, {it.target} at orient"
+        return best, target, decision, note
 
     def _unmet_required_gates(self, best) -> tuple[str, ...]:
         """Required gate names the best run's owning entry has not passed.
@@ -634,7 +759,13 @@ class Coordinator:
         phase = it.phase("orient")
         start = time.time()
         entries = self.store.all()
+        # Read before the target: a benchmark that moves in between leaves the
+        # target under the older epoch, where a later one will not trust it.
+        self._oriented_epoch = epochs_mod.known_key(self.config)
+        self._oriented_at = start
         it.target = self._target(phase.detail)
+        self._oriented_reading = (None if it.target is None
+                                  else self.config.goal.target.last)
         best = self._best()
         it.objective = best[0] if best else None
         phase.read = len(entries)
@@ -1804,35 +1935,30 @@ class Coordinator:
             pool.release_all()
 
         self._charge_seconds(budget)
-        best = self._best()
-        holdout_reason, holdout_passed = self._holdout(best, it.target)
-        decision = budget_mod.should_stop(
-            self.config,
-            measurements=best[1].metrics if best else None,
-            target=it.target,
-            verdicts_per_iteration=[i.confirmed for i in self.history
-                                    if i.kind == "iteration"] + [it.confirmed],
-            budgets=[self.domain_budget],
-            unmet_required_gates=self._unmet_required_gates(best),
-            # A passing holdout is the strongest second measurement there is:
-            # data the search never saw (#38).
-            independent_confirmation=holdout_passed or budget_mod.independent_confirmation(
-                self.config.goal, best, runs_mod.confirmation_rows(
-                    self.store, self._epoch_rows(), self.config.goal), it.target),
-            holdout=holdout_reason)
-        outstanding = [e for e, v in it.verdicts.items() if v == "assigned"]
-        if self.config.dispatch == "native" and outstanding:
-            # The work this iteration dispatched is happening in native
-            # agents outside this process. Looping now would re-rank a queue
-            # whose claims are still held; the honest stop names the handoff
-            # and the verb that resumes it.
-            decision = budget_mod.StopDecision(
-                "native-handoff",
-                detail=f"{len(outstanding)} assignment(s) outstanding: "
-                       "settle with `ar external complete`, then run `ar loop` again")
-        it.stop, it.stop_detail = decision.reason, decision.detail
-        it.objective = best[0] if best else None
         it.finished = _iso()
+        if native and outstanding:
+            # The work this iteration dispatched is happening in native agents
+            # outside this process. Looping now would re-rank a queue whose
+            # claims are still held; the honest stop names the handoff and the
+            # verb that resumes it. No decision is taken: it would be thrown
+            # away. And this is the only write, because `ar external complete`
+            # and `cancel` fold settlements into the record from here on.
+            it.stop = "native-handoff"
+            it.stop_detail = (
+                f"{len(outstanding)} assignment(s) outstanding: "
+                "settle with `ar external complete`, then run `ar loop` again")
+        else:
+            # Recorded before the decision as well as after. The decision runs
+            # the domain's probe, revision and holdout commands, any of which
+            # can hang until a person interrupts it, and the verdicts, the
+            # spend and the run ids of finished work are in no other place.
+            it.stop_detail = UNDECIDED
+            self._record(it)
+            best, it.target, decision, note = self._decide(it)
+            it.stop = decision.reason
+            it.stop_detail = "; ".join(filter(None, (decision.detail, note)))
+            it.objective = best[0] if best else None
+            it.finished = _iso()
         self.history.append(it)
         self._record(it)
         return it

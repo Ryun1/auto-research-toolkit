@@ -13,7 +13,8 @@ metrics on data the search never saw, plus any private ones. Core:
 
 * consults it only when a win is on the table -- the stop decision, the
   independent confirmation, and an explicit `ar holdout check` (and, with
-  `on_promotion`, whenever the frontier has a best) -- never from a read verb;
+  `on_promotion`, whenever the frontier has a best and the target is known)
+  -- never from a read verb;
 * keeps the rows and verdicts in coordinator state (`.ar/holdout/`), which no
   slot receives, and strips the holdout files out of every slot;
 * shows only pass/fail and the consultation count -- no brief, board line or
@@ -112,9 +113,10 @@ def _epoch(config) -> list[str]:
     return list(current_key(config))
 
 
-def consults(config) -> int:
-    """Consultations in the current epoch."""
-    epoch = _epoch(config)
+def consults(config, epoch=None) -> int:
+    """Consultations in the current epoch, or in `epoch`, a key the caller
+    already read."""
+    epoch = _epoch(config) if epoch is None else list(epoch)
     return sum(1 for r in _records(config) if r["epoch"] == epoch)
 
 
@@ -147,12 +149,13 @@ def _scope(row) -> list:
     return ["entry", revision, row.entry or ""]
 
 
-def cached(config, row, target) -> Verdict | None:
+def cached(config, row, target, epoch=None) -> Verdict | None:
     """This epoch's last verdict on `row`'s config against `target`, without
     consulting. A pass is a pass against a target, so a moving target is
     judged again rather than read from an older one."""
     from .noise import config_digest
-    epoch, digest = _epoch(config), config_digest(row)
+    epoch = _epoch(config) if epoch is None else list(epoch)
+    digest = config_digest(row)
     for record in reversed(_records(config)):
         if (record["epoch"] == epoch and record["digest"] == digest
                 and record.get("target") == target
@@ -161,29 +164,33 @@ def cached(config, row, target) -> Verdict | None:
     return None
 
 
-def _record(config, judged, target, session, **fields) -> None:
+def _record(config, judged, target, session, epoch, **fields) -> None:
     from .noise import config_digest
     config.paths.holdout.mkdir(parents=True, exist_ok=True)
     with _ledger(config).open("a") as fh:
-        fh.write(json.dumps({"epoch": _epoch(config), "digest": config_digest(judged),
+        fh.write(json.dumps({"epoch": epoch, "digest": config_digest(judged),
                              "judged": judged.id, "target": target,
                              "scope": _scope(judged),
                              "session": session, **fields},
                             sort_keys=True) + "\n")
 
 
-def consult(config, row, target, session, *, retry=False) -> Verdict:
+def consult(config, row, target, session, *, retry=False, epoch=None) -> Verdict:
     """The holdout's verdict on `row`'s config against `target`: this
     epoch's record if one exists, else one consultation -- refused once
     `max_consults` is spent. A run that fails is recorded and counted like
     any peek, and is not re-run until `retry` (`ar holdout check`) asks:
     a stop decision every iteration would otherwise re-run it without
-    bound. Its output goes to the ledger only; the verdict says it failed."""
-    found = cached(config, row, target)
+    bound. Its output goes to the ledger only; the verdict says it failed.
+
+    The epoch is read once, before the command runs: a benchmark that moves
+    under a long run must not file the verdict in the epoch that follows."""
+    epoch = _epoch(config) if epoch is None else list(epoch)
+    found = cached(config, row, target, epoch)
     if found is not None and not (retry and found.passed is None):
         return found
     cap = config.holdout.max_consults
-    if cap is not None and consults(config) >= cap:
+    if cap is not None and consults(config, epoch) >= cap:
         raise AutoresearchError(
             f"[holdout] max_consults ({cap}) reached this epoch; every peek "
             "leaks a little of the holdout, so a person decides whether to "
@@ -203,12 +210,12 @@ def consult(config, row, target, session, *, retry=False) -> Verdict:
             raise ValueError(f"exit {proc.returncode}")
         result = RunRecord.from_dict(json.loads(proc.stdout.strip().splitlines()[-1]))
     except (ValueError, IndexError, TypeError) as exc:
-        _record(config, row, target, session, failed=True, passed=None,
+        _record(config, row, target, session, epoch, failed=True, passed=None,
                 error=str(exc), stdout=proc.stdout[-2000:], stderr=proc.stderr[-2000:])
         return Verdict(None, FAILED)
     result.config = {**(result.config or {}), "holdout": True}
     passed = _passes(config, result, row, target)
-    _record(config, row, target, session, passed=passed, row=result.to_dict())
+    _record(config, row, target, session, epoch, passed=passed, row=result.to_dict())
     return Verdict(passed, "the holdout confirms it" if passed
                    else "the holdout does not confirm it")
 
@@ -233,25 +240,27 @@ def _env():
     return dict(os.environ)
 
 
-def stop_reason(config, best, target, *, session=None) -> tuple[str | None, bool]:
+def stop_reason(config, best, target, *, session=None,
+                epoch=None) -> tuple[str | None, bool]:
     """`(reason, passed)` for the stop decision on `best`.
 
     `reason` is None when there is nothing to hold (no holdout declared, or it
     passed); otherwise why a met target is not yet a win. With a `session`,
     the holdout is consulted if this config has no verdict yet (the loop);
-    without one it is only read (`ar budget`, which never peeks).
+    without one it is only read (`ar budget`, which never peeks). `epoch` is
+    the one `best` was read in, when the caller holds it.
     """
     if not declared(config) or best is None:
         return None, False
     row = best[1]
     try:
-        verdict = (consult(config, row, target, session) if session
-                   else cached(config, row, target))
+        verdict = (consult(config, row, target, session, epoch=epoch) if session
+                   else cached(config, row, target, epoch))
     except AutoresearchError as exc:
         return f"the holdout gives no verdict: {exc}", False
     if verdict is None:
         cap = config.holdout.max_consults
-        if cap is not None and consults(config) >= cap:
+        if cap is not None and consults(config, epoch) >= cap:
             return (f"the holdout cannot be consulted: [holdout] max_consults "
                     f"({cap}) is spent this epoch, and a person decides "
                     "whether to raise it"), False

@@ -88,16 +88,16 @@ def _last_revision(config):
     return config.paths.root / ".ar" / "benchmark-revision.json"
 
 
-def _read_revision(config) -> str:
-    """The revision the command gives now, or gave within the last minute; it
-    raises when the command fails, with no fallback."""
+def _read_revision(config, fresh=False) -> str:
+    """The revision the command gives now, or gave within the last minute
+    unless `fresh`; it raises when the command fails, with no fallback."""
     if "benchmark_revision" not in config.commands:
         return ""
     import json
     import time
     key = str(config.paths.root)
     hit = _REVISIONS.get(key)
-    if hit and time.monotonic() - hit[1] < REVISION_TTL_SECONDS:
+    if hit and not fresh and time.monotonic() - hit[1] < REVISION_TTL_SECONDS:
         return hit[0]
     value = _run(config, "benchmark_revision", config.paths.root)
     _REVISIONS[key] = (value, time.monotonic())
@@ -137,14 +137,16 @@ def current_key(config) -> tuple[str, str]:
     return evaluator.identity(config), benchmark_revision(config)
 
 
-def known_key(config) -> tuple[str, str] | None:
+def known_key(config, fresh=False) -> tuple[str, str] | None:
     """`current_key` for a caller that can do without it: None when the epoch
     cannot be read now. Silent, and it takes no fallback, because the reader
     that needs the epoch asks `current_key` next and says what went wrong; a
-    failure here must not add a line to that, or stop a verb before it."""
+    failure here must not add a line to that, or stop a verb before it.
+    `fresh` runs the revision command even inside its minute: the stop decision
+    has to see a benchmark that moved a second ago."""
     from . import evaluator
     try:
-        return evaluator.identity(config), _read_revision(config)
+        return evaluator.identity(config), _read_revision(config, fresh)
     except Exception:                # the command is domain input
         return None
 
@@ -198,10 +200,11 @@ def segment(config, records, current=None) -> list[Epoch]:
     return out
 
 
-def current_rows(config, records, label=None) -> list:
+def current_rows(config, records, label=None, current=None) -> list:
     """The rows the frontier may compare: the current epoch's, or the epoch
-    `label` names (`ar board --epoch`)."""
-    listed = segment(config, records)
+    `label` names (`ar board --epoch`). `current` is the epoch key of a caller
+    that already read it, as `segment` takes it."""
+    listed = segment(config, records, current)
     if label is None:
         chosen = [e for e in listed if e.current]
         return chosen[0].rows if chosen else []

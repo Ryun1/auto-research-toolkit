@@ -161,7 +161,9 @@ The iteration then ends at the handoff. While any assignment is
 outstanding, curate, distil and qc do not run — nothing has come back to
 close out — and each is recorded as skipped with that reason. The loop stops
 with `stop: native-handoff` rather than re-ranking a queue whose claims are
-still held, and `ar loop` prints a manifest: one line per assignment with
+still held. It takes no stop decision, so it never consults a declared
+[holdout]: once the best meets the target, run `ar holdout check`, or `ar
+budget` keeps saying running. `ar loop` prints a manifest: one line per assignment with
 its entry, run ceiling, expiry and workspace, and `ar external show <id>`
 for its brief. The surrounding harness's subagents do the work and settle
 each one with `ar --session <session> external complete <id> --report
