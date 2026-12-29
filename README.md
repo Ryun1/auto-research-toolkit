@@ -457,12 +457,22 @@ record holds (pvfast-stwo-simd H10/H11).
 every inbox file past 64 KiB that terminal evidence belongs in
 `data/artifacts/`; a bare `mv` dangles the memos and sources that cite it.
 `ar relocate inbox/<file>` performs the whole surgery: every refusal checked
-up front (destination exists, destination still inside the inbox, source
-outside the inbox, destination outside the domain root or the findings lane,
-destination on a path the coordinator owns, missing reason),
-then the move, then every recorded pointer rewritten — including closed
-entries' `result.memo` — through the atomic record save with a history
-event, then the views re-rendered, so `validate` follows clean (QSB H32).
+up front (another file at the destination, destination still inside the inbox,
+source outside the inbox, destination outside the domain root or the findings
+lane, destination on a path the coordinator owns, missing reason), then the
+copy, then every recorded pointer rewritten — including closed entries'
+`result.memo` — through the atomic record save with a history event, then the
+views re-rendered, and the inbox file removed last, so `validate` follows clean
+(QSB H32). A run that dies on the way loses nothing: the same command, run
+again, finishes it.
+
+A pointer inside a longer source (`inbox/x.md:12`, `a.md; inbox/x.md s3`) is
+rewritten where it stands. What cites the old path elsewhere — an entry's prose,
+a run row's outputs, a document, another member's record — is left as it is and
+listed in the output; in a git checkout, files git ignores are not searched. If
+the inbox file is gone while entries still cite it, the pointers are rewritten
+only where a `relocate` event shows that the file they mean went to that
+destination; otherwise the verb refuses and says how to vouch for it.
 
 **The installed core is part of the environment the records trust.** A copied
 (non-editable) install lags its checkout silently, and a stale install
