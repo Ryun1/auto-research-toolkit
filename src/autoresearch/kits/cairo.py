@@ -185,11 +185,11 @@ _STRAY = re.compile(r"diff --|--- |\+\+\+ |@@|GIT binary patch|Binary files |Fil
 
 
 def _parse(patch: str) -> tuple[list[str], list[list[tuple[str, str]]]]:
-    """The paths a patch names and each hunk's new text, as (mark, line) pairs:
-    `+` a line it adds, ` ` one it keeps, `-` and no text one it removes. Read
-    as `git apply` reads them: by line feeds only, and by each hunk's own line
-    counts, so a removed `-- x` is not a header. Raises KitError on any header
-    that is not an addition or an edit of one text file under one name."""
+    """The path each file section names, and each hunk's new text as (mark, line)
+    pairs: `+` a line it adds, ` ` one it keeps, `-` and no text one it removes.
+    Read as `git apply` reads them: by line feeds only, and by each hunk's own
+    line counts, so a removed `-- x` is not a header. Raises KitError on any
+    header that is not an addition or an edit of one text file under one name."""
     lines = patch.split("\n")
     if not lines[-1]:
         lines.pop()
@@ -261,13 +261,13 @@ def _parse(patch: str) -> tuple[list[str], list[list[tuple[str, str]]]]:
                 at += 1
             if line().startswith("\\ "):
                 at += 1
-    return list(dict.fromkeys(paths)), hunks
+    return paths, hunks
 
 
 def touched(patch: str) -> list[str]:
-    """Every path the patch names, so every path it changes. Raises KitError
+    """Every path the patch names, once, so every path it changes. Raises KitError
     where that cannot be said: a caller never compares a list missing one."""
-    return _parse(patch)[0]
+    return list(dict.fromkeys(_parse(patch)[0]))
 
 
 # Cairo's tokens as far as finding an attribute needs them. A comment runs to the
@@ -286,6 +286,12 @@ def _other_cfg(hunk: list[tuple[str, str]]) -> str | None:
     brackets do not compile."""
     text = "".join(line + "\n" for _, line in hunk)
     marks = "".join(mark * (len(line) + 1) for mark, line in hunk)
+
+    # The hosted check is not visible and may match raw lines, so the literal form
+    # is refused wherever a line adds it: in a comment, and as `#[cfg( test )]`.
+    for mark, line in hunk:
+        if mark == "+" and re.search(r"#\[cfg\((?!test\))", line):
+            return f"cfg other than cfg(test): {line.strip()}"
 
     def tokens(at: int):
         return (m for m in _TOKEN.finditer(text, at) if not m.group().startswith("//"))
@@ -344,9 +350,10 @@ def check_patch(patch: str, surface, forbidden=(),
 
     `surface` and `forbidden` are fnmatch globs over repository paths, where
     `*` also crosses `/`: `crates/x/src/*.cairo` is every Cairo file under it.
-    Files may be added and edited, never deleted or renamed, and no `cfg`
-    attribute other than `cfg(test)` may be added or edited, however it is laid
-    out: the test runner would compile other code than the account.
+    Files may be added and edited, each in one section of the patch, never
+    deleted or renamed, and no `cfg` attribute other than `cfg(test)` may be
+    added or edited, however it is laid out: the test runner would compile other
+    code than the account.
 
     None means `apply_patch` changes only files on the surface, none of them
     forbidden, on any disk. So `forbidden` also covers the spellings macOS opens
@@ -370,9 +377,14 @@ def check_patch(patch: str, surface, forbidden=(),
         if (_matches(path, forbidden) or not _matches(path, surface)
                 or _matches(_spelling(path), [_spelling(p) for p in forbidden])):
             return f"{path} is outside the edit surface {list(surface)}"
-        other = spelled.setdefault(_spelling(path), path)
-        if other != path:
+        other = spelled.get(_spelling(path))
+        # git applies a second section to what the first one left, so neither shows
+        # the file as it ends: the second can delete what kept a cfg apart.
+        if other == path:
+            return f"{path} is named by two file sections"
+        if other:
             return f"{other} and {path} are one file on macOS and two on Linux"
+        spelled[_spelling(path)] = path
     return next(filter(None, map(_other_cfg, hunks)), None)
 
 

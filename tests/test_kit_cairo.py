@@ -270,11 +270,13 @@ def cfg_check(body):
     " #[\n-inline\n+cfg(feature: 'x')\n ]\n",                           # live
     " #[cfg(\n-    test,\n     feature: 'x'\n )]\n",                      # live
     "+#[cfg(test), cfg(feature: 'x')]\n",
+    "+// once behind #[cfg(feature: 'x')]\n",      # the hosted check may read raw lines
+    "+#[cfg( test )]\n",
     "+#[cfg]\n",
 ])
 def test_a_cfg_is_refused_however_it_is_laid_out(body):
     got = cfg_check(body + " fn f() {}\n")
-    assert got and got.startswith("cfg other than cfg(test): #"), got
+    assert got and got.startswith("cfg other than cfg(test): "), got
 
 
 @pytest.mark.parametrize("body", [
@@ -296,7 +298,6 @@ def test_an_attribute_the_hunk_shows_part_of_is_refused_if_it_may_be_a_cfg(body)
     " #[cfg(feature: 'x')]\n+#[inline]\n fn f() {}\n",
     " #[cfg(\n     feature: 'x'\n )]\n fn f() {\n+    g();\n }\n",
     "     feature: 'x'\n )]\n fn f() {\n+    g();\n }\n",
-    "+// once behind #[cfg(feature: 'x')]\n",
     "+let n = 'a'; // lead #\n fn f() {}\n",
     "+let s = \"## a #[b] #\";\n",
     "+#[derive(Copy, Drop)]\n+struct S { cfg: u8 }\n",
@@ -312,6 +313,17 @@ def test_an_attribute_the_hunk_shows_part_of_is_refused_if_it_may_be_a_cfg(body)
 ])
 def test_code_that_adds_no_other_cfg_is_not_refused(body):
     assert cfg_check(body) is None
+
+
+def test_a_file_named_by_two_sections_is_refused():
+    """git applies both: the first is harmless, the second only deletes, and the
+    file they leave has a live cfg (built with Scarb 2.18.0)."""
+    first = ("@@ -1 +1,8 @@\n+#[\n+inline\n+\n+\n+\n+cfg(feature: 'x')]\n"
+             "+fn f() {}\n fn ok() {}\n")
+    second = "@@ -2,2 +2 @@\n-inline\n \n"
+    parts = [headers("a/src/a.cairo", "b/src/a.cairo", hunk) for hunk in (first, second)]
+    assert [cairo.check_patch(part, ["src/*"]) for part in parts] == [None, None]
+    assert "two file sections" in cairo.check_patch("".join(parts), ["src/*"])
 
 
 def test_touched_lists_each_path_once_or_raises():
