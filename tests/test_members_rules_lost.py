@@ -1,7 +1,9 @@
 """A domain that an umbrella's globs match never loses the umbrella's rules in
 silence: its load is refused, or `ar validate` says so on both sides."""
 import os
+import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -173,6 +175,54 @@ def test_a_session_worktree_is_not_reported(ruled):
         assert _problems(root) == []
 
 
+@pytest.mark.parametrize("lost", ["pruned", "moved"])
+def test_a_leftover_session_worktree_is_not_reported(ruled, tmp_path, lost):
+    _commit(ruled)
+    _git(ruled, "worktree", "add", "-q", "domains/a-session-s1")
+    if lost == "pruned":
+        shutil.rmtree(ruled / ".git" / "worktrees")
+    else:
+        ruled = ruled.rename(tmp_path / "moved")
+    session = ruled / "domains" / "a-session-s1"
+    for root in (ruled, session, session / "domains" / "a"):
+        assert _problems(root) == []
+
+
+@pytest.mark.parametrize("kind", ["checkout", "bare", "nested", "pruned"])
+def test_a_worktree_of_another_repository_is_reported(ruled, tmp_path, kind):
+    """It is a domain, and no part of the repository that holds the umbrella."""
+    _commit(ruled)
+    source = member_domain(tmp_path / "source", ("M", "N"), name="n")
+    _commit(source)
+    if kind == "bare":
+        _git(tmp_path, "clone", "-q", "--bare", str(source), "bare.git")
+        source = tmp_path / "bare.git"
+    elif kind == "nested":
+        _git(ruled, "clone", "-q", str(source), "domains/n")
+        source = ruled / "domains" / "n"
+    other = ruled / "domains" / "n-session-s1"
+    _git(source, "worktree", "add", "-q", str(other))
+    if kind == "pruned":
+        shutil.rmtree(source / ".git" / "worktrees")
+    own, = _problems(other)
+    assert "NOT applied" in own
+    assert [p for p in _problems(ruled) if "domains/n-session-s1 matches" in p]
+
+
+def test_a_checkout_under_an_umbrella_in_no_repository_is_reported(ruled):
+    _commit(ruled / "domains" / "a")
+    member_domain(ruled / "domains" / "b", ("C", "D"))
+    assert "NOT applied" in _problems(ruled / "domains" / "a")[0]
+    assert "NOT applied" in _problems(ruled)[0]
+
+
+def test_an_umbrella_that_is_itself_a_worktree_knows_its_sessions(ruled, tmp_path):
+    _commit(ruled)
+    _git(ruled, "worktree", "add", "-q", str(tmp_path / "w"))
+    _git(tmp_path / "w", "worktree", "add", "-q", "domains/a-session-s1")
+    assert _problems(tmp_path / "w") == []
+
+
 def test_a_git_file_that_leads_nowhere_is_reported(ruled):
     """Nothing says it is a worktree, and the rules are not applied in it."""
     (ruled / "domains" / "a" / ".git").write_text("gitdir: " + "x" * 5000)
@@ -231,6 +281,26 @@ def test_a_member_a_glob_names_needs_no_listing(ruled, shut):
     toml.write_text(toml.read_text().replace('"domains/*"', '"domains/a"'))
     shut(ruled / "domains")
     assert _problems(ruled) == _problems(ruled / "domains" / "a") == []
+    assert "bin/measure" in [r.pattern for r in DomainConfig.load(
+        ruled / "domains" / "a").policy.human_only]
+
+
+@pytest.mark.parametrize("pattern", [
+    "domains/*", "domains/a", "*/a", "*/*/bin", "domains/../domains/a", "**",
+    "**/bin", "domains/**/x", "domains/**/bin", "domains/a/", "./domains/a", "none/*",
+    "none", "domain.toml/*", "domains/[ab]", "**/domains/**/entries", "domains/ln/*"])
+def test_a_glob_matches_what_pathlib_matches(ruled, pattern):
+    (ruled / "domains" / "ln").symlink_to("a")
+    assert members._glob(ruled, pattern) == sorted(
+        {p for p in ruled.glob(pattern) if p.is_dir()})
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 13), reason="a valid glob from 3.13")
+def test_a_glob_pathlib_refuses_is_refused_by_name(ruled):
+    toml = ruled / "domain.toml"
+    toml.write_text(toml.read_text().replace('"domains/*"', '"none/**x"'))
+    with pytest.raises(ConfigError, match="is not a valid glob"):
+        Workspace.load(ruled)
 
 
 def test_an_unlistable_directory_beside_a_domain_is_not_its_problem(ruled, shut):

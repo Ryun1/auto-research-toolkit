@@ -498,9 +498,10 @@ with no members the flag says so on stderr and shows the one domain. With
 its path, and a stderr note a section writes is prefixed with its path.
 A worktree or nested repository under a member glob (a `.git` entry) is never
 a member, so `ar session create` in a member does not break the workspace.
-A nested repository or submodule that is a domain still loads, without the
-umbrella's tables and rules, so `validate` reports it as a problem both there
-and in the umbrella; a linked worktree is not reported. A directory a member
+A domain there that is a checkout of another repository (a nested clone, a
+submodule, a worktree of either) still loads, without the umbrella's tables and
+rules, so `validate` reports it as a problem both there and in the umbrella; a
+worktree of the umbrella's own repository is not reported. A directory a member
 glob has to list and cannot is reported the same way.
 `ar reap --all-domains` lists reapable claims across members, and `ar reap ID`
 frees an id in whichever member owns it. `ar domains` lists the workspace.
