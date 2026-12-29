@@ -20,6 +20,7 @@ misconfigured domain fails *before* an iteration is spent, not during one.
 from __future__ import annotations
 
 import math
+import os
 import pathlib
 import re
 import tomllib
@@ -446,13 +447,14 @@ class DomainConfig:
         # is checked here, not at parse time -- from the umbrella and from
         # every member, since a prefix a member shares with a sibling makes
         # the member's own ids ambiguous too.
-        from .members import Workspace, unparseable_ancestors
+        from .members import Workspace, rules_not_applied, unparseable_ancestors
         try:
             Workspace.for_domain(self)
         except ConfigError as exc:
             problems.append(f"domains: {exc}")
         problems += [f"domains: {p}"
-                     for p in unparseable_ancestors(self.paths.root)]
+                     for p in (*unparseable_ancestors(self.paths.root),
+                               *rules_not_applied(self))]
         if self.challenge.source:
             # Lazy: keeps the config module's import graph free of the
             # adapters, which need only `errors`.
@@ -467,6 +469,7 @@ class DomainConfig:
 
     @classmethod
     def load(cls, root) -> DomainConfig:
+        given = _as_reached(root)
         root = pathlib.Path(root).resolve()
         config_path = root / CONFIG_NAME
         if not config_path.exists():
@@ -490,6 +493,7 @@ class DomainConfig:
         from . import inherit, members
         sources: dict[str, str] = {}
         umbrella_root = None
+        members.refuse_outside_member(given, root)
         found = members.umbrella_raw(root)
         if found is not None:
             umbrella_root, umbrella_data = found
@@ -873,6 +877,23 @@ def _members(raw) -> tuple[str, ...]:
     return tuple(g.strip() for g in globs)
 
 
+def _as_reached(path) -> pathlib.Path:
+    """`path` made absolute with its links kept. The directory a shell reached
+    through a link has lost the link in `getcwd`; `$PWD` still has it, and is
+    believed only while it names that same directory (as `pwd -L` does)."""
+    path = pathlib.Path(path)
+    if path.is_absolute():
+        return path
+    here = pathlib.Path.cwd()
+    named = os.environ.get("PWD", "")
+    try:
+        if os.path.isabs(named) and os.path.samefile(named, here):
+            here = pathlib.Path(named)
+    except OSError:
+        pass                    # a stale $PWD names nothing
+    return here / path
+
+
 def discover(start=None) -> pathlib.Path:
     """Nearest enclosing directory containing a domain.toml.
 
@@ -883,6 +904,9 @@ def discover(start=None) -> pathlib.Path:
     here = pathlib.Path(start or pathlib.Path.cwd()).resolve()
     for candidate in [here, *here.parents]:
         if (candidate / CONFIG_NAME).exists():
+            # Here, because the path returned no longer says how it was reached.
+            from .members import refuse_outside_member
+            refuse_outside_member(_as_reached(start or ""), candidate)
             return candidate
     raise ConfigError(
         f"no {CONFIG_NAME} in {here} or any parent. Run from inside a domain, "

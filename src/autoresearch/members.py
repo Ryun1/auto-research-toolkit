@@ -41,6 +41,7 @@ import os
 import pathlib
 import re
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -97,6 +98,47 @@ def _made(path: pathlib.Path) -> bool:
     return True
 
 
+def _glob(root: pathlib.Path, pattern: str) -> list[pathlib.Path]:
+    """The directories the relative `pattern` matches under `root`, sorted.
+
+    Only a wildcard lists a directory. From Python 3.12 `Path.glob` lists the
+    parent of a part with no wildcard too, so `domains/a` matched nothing where
+    `domains` can be entered and not listed, and the member lost its rules."""
+    parts = pathlib.PurePath(pattern).parts
+    if not parts:
+        raise ValueError(f"Unacceptable pattern: {pattern!r}")  # as pathlib says
+    for part in parts:
+        if "**" in part and part != "**":
+            next(root.glob(part), None)     # refused by name before 3.13
+    found = [root]
+    for i, part in enumerate(parts, 1):
+        if _is_wild(part):
+            found = [p for d in found for p in d.glob(part)
+                     # `**` does not go through a link.
+                     if part != "**" or i == len(parts) or p == d
+                     or not p.is_symlink()]
+        else:
+            found = [d / part for d in found if _reachable(d / part)]
+        found = list(dict.fromkeys(found))
+    return sorted(p for p in found if p.is_dir())
+
+
+def _is_wild(part: str) -> bool:
+    return any(c in part for c in "*?[")
+
+
+def _reachable(path: pathlib.Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:             # no permission, or a name too long for the disk
+        return False
+
+
+def _outside(pattern: str, match: pathlib.Path) -> str:
+    return (f"[domains] member glob {pattern!r} matches {match}, which is not "
+            "inside the umbrella's directory; a member lives below its umbrella")
+
+
 def _expand(root: pathlib.Path, globs, strict: bool) -> dict[str, pathlib.Path]:
     """Member directories matched by `globs`, keyed by their path relative to
     `root`, in glob order. `strict` refuses every problem; otherwise a glob
@@ -112,7 +154,7 @@ def _expand(root: pathlib.Path, globs, strict: bool) -> dict[str, pathlib.Path]:
                     f"are globs relative to the umbrella's {CONFIG_NAME}")
             continue
         try:
-            matches = sorted(p for p in root.glob(pattern) if p.is_dir())
+            matches = _glob(root, pattern)
         except (ValueError, NotImplementedError) as exc:
             if strict:
                 raise ConfigError(
@@ -130,16 +172,14 @@ def _expand(root: pathlib.Path, globs, strict: bool) -> dict[str, pathlib.Path]:
                 continue        # the umbrella is not its own member
             if rel is None:
                 if strict:
-                    raise ConfigError(
-                        f"[domains] member glob {pattern!r} matches {match}, "
-                        "which is not inside the umbrella's directory; a "
-                        "member lives below its umbrella")
+                    raise ConfigError(_outside(pattern, match))
                 continue
             if (resolved / ".git").exists():
                 # A worktree (`.git` file) or a nested repo (`.git` dir) is a
                 # checkout, never a member: `ar session create` in a member
                 # puts a whole-repo worktree under `domains/`, carrying the
-                # umbrella's own domain.toml.
+                # umbrella's own domain.toml. `rules_not_applied` reports a
+                # checkout of another repository, which runs without the rules.
                 continue
             if not (resolved / CONFIG_NAME).exists():
                 if strict:
@@ -279,6 +319,150 @@ def unparseable_ancestors(root) -> list[str]:
                 "domain's umbrella, its shared tables and safety rules are "
                 "NOT applied")
     return problems
+
+
+def _matched(root: pathlib.Path, globs) -> Iterator[tuple[str, pathlib.Path]]:
+    """Every directory `globs` match under `root`, with its glob, `_expand`'s
+    members or not. A glob that matches badly contributes nothing."""
+    for pattern in globs:
+        if pathlib.PurePath(pattern).is_absolute():
+            continue
+        try:
+            matches = _glob(root, pattern)
+        except (ValueError, NotImplementedError):
+            continue
+        for match in matches:
+            yield pattern, match
+
+
+def refuse_outside_member(given: pathlib.Path, root: pathlib.Path) -> None:
+    """Refuse the domain at `root` when `given`, the absolute path it was
+    reached by with its links kept, passes an umbrella whose globs match it
+    from outside: `umb/domains/m` linking to a directory elsewhere.
+
+    The walk up starts from the resolved root and never meets that umbrella,
+    so the domain ran without its safety rules, while the umbrella and every
+    sibling refused the workspace. Opened by its real path, nothing says that
+    an umbrella exists, and it loads."""
+    if given == given.resolve():
+        return              # no link on the way: nothing the walk up misses
+    for candidate in given.parents:
+        config_path = candidate / CONFIG_NAME
+        if not config_path.exists():
+            continue
+        umbrella = candidate.resolve()
+        for pattern, match in _matched(umbrella,
+                                       _globs_in(_read_ancestor(config_path))):
+            if (same_dir(match, root)
+                    and below(match.resolve(), umbrella) is None):
+                raise ConfigError(
+                    f"umbrella at {umbrella}: {_outside(pattern, match)}")
+
+
+def _common_dir(checkout: pathlib.Path) -> pathlib.Path | None:
+    """The git directory that the worktrees of the repository checked out at
+    `checkout` share; None when its `.git` does not say. It may be gone."""
+    git = checkout / ".git"
+    if not git.is_file():
+        return git
+    try:
+        gitdir = checkout / git.read_text(
+            errors="replace").removeprefix("gitdir:").strip()
+        if gitdir.is_dir():
+            # Only a linked worktree has one; a submodule's `.git` file leads
+            # to a whole repository.
+            common = gitdir / "commondir"
+            return gitdir / common.read_text().strip() if common.is_file() else gitdir
+    except (OSError, UnicodeDecodeError):
+        return None
+    # A worktree whose metadata was pruned, or whose repository moved: only
+    # the path is left to say what it was.
+    return gitdir.parent.parent if gitdir.parent.name == "worktrees" else None
+
+
+def _own_repo(root: pathlib.Path, umbrella: pathlib.Path) -> bool:
+    """Whether the checkout at `root` is of another repository than the one
+    `umbrella` is in: a nested clone, a submodule, or a worktree of either.
+    A worktree of the umbrella's own, such as `ar session create` makes, is
+    not, and neither is a leftover of one."""
+    if not (root / ".git").exists():
+        return False
+    common = _common_dir(root)
+    if common is None:
+        return True             # cannot tell: say so rather than pass it
+    if not _made(common):
+        return False            # a worktree's leftover, with nothing to compare
+    for above in (umbrella, *umbrella.parents):
+        if (above / ".git").exists():
+            shared = _common_dir(above)
+            return (shared is None or not _made(shared)
+                    or not same_dir(common, shared))
+    return True                 # the umbrella is in no repository
+
+
+def _unlistable(root: pathlib.Path, globs) -> list[tuple[pathlib.Path, str]]:
+    """The directories `globs` have to list under `root` and cannot, with why.
+    `Path.glob` passes over one in silence, and one that can still be entered
+    (mode 111) may hold members."""
+    found: dict[pathlib.Path, str] = {}
+    for pattern in globs:
+        parts = pathlib.PurePath(pattern).parts
+        for i, part in enumerate(parts):
+            if not _is_wild(part):
+                continue
+            # `**` lists every directory below, any other part only its parent.
+            prefix = "/".join(parts[:i + (part == "**")])
+            listed = _matched(root, [prefix]) if prefix else [("", root)]
+            for _, directory in listed:
+                try:
+                    with os.scandir(directory):
+                        pass
+                except OSError as exc:
+                    found[directory] = exc.strerror or str(exc)
+    return list(found.items())
+
+
+def rules_not_applied(config: DomainConfig) -> list[str]:
+    """A problem for each place where an umbrella's rules look applied and are
+    not, from the umbrella's side and from the domain's.
+
+    Loading passes over both on purpose or by necessity: a checkout of another
+    repository is never a member, and a directory that cannot be listed
+    names no members. Either way a domain runs without the umbrella's
+    `human_only` and `never_push_remotes`, so `ar validate` must say so, as it
+    does for `unparseable_ancestors`."""
+    root = config.paths.root
+    # Two globs may match one directory; a glob may reach the umbrella itself.
+    nested = dict.fromkeys(
+        match.relative_to(root).as_posix()
+        for _, match in _matched(root, config.members)
+        if (match / CONFIG_NAME).exists() and _own_repo(match, root)
+        and not same_dir(match, root))
+    out = [f"{path} matches a member glob but is a checkout of another git "
+           "repository, so it is not a member: this umbrella's shared tables and safety "
+           "rules are NOT applied in it -- keep it in this repository, narrow "
+           "the glob, or remove it if it is a leftover session worktree"
+           for path in nested]
+    out += [f"{directory} cannot be listed ({why}); a member in it runs "
+            "without this umbrella's shared tables and safety rules"
+            for directory, why in _unlistable(root, config.members)]
+    if config.umbrella_root is not None:
+        return out              # a member: the rules are applied
+    for candidate in root.parents:
+        globs = _declared_globs(candidate / CONFIG_NAME)
+        if globs and _own_repo(root, candidate) and any(
+                same_dir(match, root)
+                for _, match in _matched(candidate, globs)):
+            out.append(
+                f"the umbrella at {candidate} matches this domain, which is a "
+                "checkout of another git repository and so not a member: the umbrella's "
+                "shared tables and safety rules are NOT applied")
+        out += [f"{directory} cannot be listed ({why}); if the umbrella at "
+                f"{candidate} matches this domain, its shared tables and "
+                "safety rules are NOT applied"
+                for directory, why in _unlistable(candidate, globs)
+                if below(root, directory) not in (None, pathlib.Path())]
+    return out
 
 
 @dataclass

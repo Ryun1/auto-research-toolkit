@@ -463,7 +463,11 @@ empty one, which would silently drop every inherited rule, so it is refused.
 An unparseable `domain.toml` above a member that declares `[domains]` refuses
 the member's load, since the member would otherwise run without the
 umbrella's safety rules; any other unparseable `domain.toml` above a domain
-is a `validate` problem, not a silent skip.
+is a `validate` problem, not a silent skip. For the same reason a member glob
+matching a link that leads out of the umbrella refuses the load from the
+umbrella, from its members and through that link (`umbrella/domains/m`, or a
+shell that changed into it); opened by its real path the directory is a domain
+on its own, since nothing there says an umbrella exists.
 
 Relative paths inside inherited tables (`skills.dir`, `forbidden_paths`)
 resolve against each member's own root, not the umbrella's, so a shared
@@ -494,6 +498,11 @@ with no members the flag says so on stderr and shows the one domain. With
 its path, and a stderr note a section writes is prefixed with its path.
 A worktree or nested repository under a member glob (a `.git` entry) is never
 a member, so `ar session create` in a member does not break the workspace.
+A domain there that is a checkout of another repository (a nested clone, a
+submodule, a worktree of either) still loads, without the umbrella's tables and
+rules, so `validate` reports it as a problem both there and in the umbrella; a
+worktree of the umbrella's own repository is not reported. A directory a member
+glob has to list and cannot is reported the same way.
 `ar reap --all-domains` lists reapable claims across members, and `ar reap ID`
 frees an id in whichever member owns it. `ar domains` lists the workspace.
 
