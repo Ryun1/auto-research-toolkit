@@ -8,6 +8,7 @@ reproducing what the hand-written parsers measured.
 import json
 import pathlib
 import subprocess
+import sys
 
 import pytest
 
@@ -313,6 +314,62 @@ def test_an_attribute_the_hunk_shows_part_of_is_refused_if_it_may_be_a_cfg(body)
 ])
 def test_code_that_adds_no_other_cfg_is_not_refused(body):
     assert cfg_check(body) is None
+
+
+NO_NEWLINE = "\\ No newline at end of file\n"
+
+
+@pytest.mark.parametrize("hunks", [
+    f"@@ -2 +2,3 @@\n fn b() {{}}\n+#[cf\n{NO_NEWLINE}+g(feature: 'x')] fn f() {{}}\n",
+    f"@@ -2 +2,2 @@\n fn b() {{}}\n+#[cf\n{NO_NEWLINE}@@ -3,0 +4 @@\n+g(feature: 'x')] fn f() {{}}\n",
+    f"@@ -2 +2,2 @@\n+#[cf\n{NO_NEWLINE}-fn b() {{}}\n{NO_NEWLINE}+g(feature: 'x')] fn f() {{}}\n",
+    f"@@ -1,2 +1 @@\n-fn a() {{}}\n{NO_NEWLINE} fn b() {{}}\n",
+])
+def test_nothing_follows_the_end_of_the_file(hunks):
+    """git joins the lines around the marker, across hunks too: the kit would see
+    `#[cf` and `g(feature: 'x')]` where the file has a cfg."""
+    assert "after the end of the file" in cairo.check_patch(
+        headers("a/src/a.cairo", "b/src/a.cairo", hunks), ["src/*"])
+
+
+@pytest.mark.parametrize("hunk, after", [
+    (f"@@ -2 +2,2 @@\n-fn b() {{}}\n{NO_NEWLINE}+fn c() {{}}\n+fn d() {{}}\n",
+     "fn c() {}\nfn d() {}\n"),
+    (f"@@ -2 +2,2 @@\n-fn b() {{}}\n{NO_NEWLINE}+fn b() {{}}\n+fn c() {{}}\n{NO_NEWLINE}",
+     "fn b() {}\nfn c() {}"),
+    (f"@@ -1,2 +1,2 @@\n-fn a() {{}}\n+fn c() {{}}\n fn b() {{}}\n{NO_NEWLINE}",
+     "fn b() {}"),
+])
+def test_a_file_that_ends_without_a_newline_passes_and_lands(tmp_path, hunk, after):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.cairo").write_text("fn a() {}\nfn b() {}")
+    patch = headers("a/src/a.cairo", "b/src/a.cairo", hunk)
+    assert cairo.check_patch(patch, ["src/*"]) is None
+    assert cairo.apply_patch(tmp_path, patch) is None
+    assert (tmp_path / "src" / "a.cairo").read_text().endswith("}\n" + after)
+
+
+@pytest.mark.parametrize("body", [
+    "+//#\n" * 52_000,
+    "+" + "//#" * 40_000 + "\n" + "+//\n" * 30_000,
+    "+x\n " + "#[cfg(\\\"" * 32_000 + "\n",
+    " // #[ cfg (\n" * 10_000 + "+" + "a " * 60_000 + "\n",
+    "+//#\n" * 26_000 + " [cfg(" + "a " * 60_000 + "\n",
+], ids=["comments", "one-line", "strings", "commented-cfgs", "shared-tail"])
+def test_the_time_to_read_a_patch_grows_with_its_size(body):
+    """At the size cap a check takes under a second of CPU time. One that reads on
+    from each `#` takes minutes; the child is killed after 20 s of CPU, which a
+    busy machine does not use up."""
+    marks = [line[:1] for line in body.split("\n")[:-1]]
+    old, new = (sum(m in keep for m in marks) for keep in (" -", " +"))
+    patch = headers("a/src/a.cairo", "b/src/a.cairo", f"@@ -9,{old} +9,{new} @@\n{body}")
+    assert 200_000 < len(patch) <= cairo.MAX_PATCH_BYTES
+    child = ("import resource, sys; resource.setrlimit(resource.RLIMIT_CPU, (20, 20)); "
+             "sys.path.insert(0, sys.argv[1]); import cairo; "
+             "cairo.check_patch(sys.stdin.read(), ['src/*'])")
+    done = subprocess.run([sys.executable, "-c", child, str(pathlib.Path(cairo.__file__).parent)],
+                          input=patch, text=True, capture_output=True)
+    assert done.returncode == 0, done.stderr or "over 20 s of CPU time"
 
 
 def test_a_file_named_by_two_sections_is_refused():

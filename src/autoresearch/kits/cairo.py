@@ -244,22 +244,31 @@ def _parse(patch: str) -> tuple[list[str], list[list[tuple[str, str]]]]:
             if not _HUNK.match(line()):
                 refuse("a file header with no hunk")
         paths += names
+        # The marks that may not follow in this section: git joins what comes after
+        # a `\ No newline` marker to the line before it, in the next hunk too.
+        ended = last = ""
         while _HUNK.match(line()):
             left = [int(count or 1) for count in _HUNK.match(line()).groups()]
             hunks.append([])
             at += 1
             while any(left):
-                mark = line()[:1]
-                if at == len(lines) or mark not in ("", " ", "-", "+", "\\"):
+                mark = line()[:1] or " "
+                if at == len(lines) or mark not in " -+\\":
                     refuse("a hunk that ends before its line counts")
-                left[0] -= mark in ("", " ", "-")
-                left[1] -= mark in ("", " ", "+")
+                left[0] -= mark in " -"
+                left[1] -= mark in " +"
                 if min(left) < 0:
                     refuse("a hunk that does not match its line counts")
-                if mark != "\\":
-                    hunks[-1].append((mark or " ", "" if mark == "-" else line()[1:]))
+                if mark in ended:
+                    refuse("a line after the end of the file")
+                if mark == "\\":
+                    ended += " " if last == "-" else " +"
+                else:
+                    hunks[-1].append((mark, "" if mark == "-" else line()[1:]))
+                    last = mark
                 at += 1
             if line().startswith("\\ "):
+                ended += " " if last == "-" else " +"
                 at += 1
     return paths, hunks
 
@@ -274,8 +283,35 @@ def touched(patch: str) -> list[str]:
 # line feed; a string of either quote may span lines.
 _TOKEN = re.compile(r"""//[^\n]*|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|\w+|\S""", re.S)
 _CFG_TEST = ["#", "[", "cfg", "(", "test", ")", "]"]
+# An attribute that needs no reading on: any other name, or `cfg(test)`, in one piece.
+_PLAIN = re.compile(r"#\[(?:(?!cfg\b)\w|cfg\(test\)\])")
 # What only a cfg says, of the words that can stand inside one.
 _IN_CFG = re.compile(r"\bcfg(?: \(|$)|\b(?:not|and|or) \(|\b(?:feature|target|gas) : ['\"]")
+
+
+def _ahead(text: str, marks: str) -> tuple[list[int], list[int], list[int]]:
+    """For each place in a hunk's new text, read as code from there on: where the
+    next token starts, where the next `#` or `]` is, and where the next line the
+    patch changed is; len(text) for none. Found once for all places, from the end:
+    a scan from each `#` reads what follows many of them once for each."""
+    none = line = len(text)
+    token, close, change = ([none] * (none + 1) for _ in range(3))
+    # Where a string open at the next place ends, and one open at the place after it.
+    single = single1 = double = double1 = none
+    for at in range(none - 1, -1, -1):
+        char = text[at]
+        change[at] = change[at + 1] if marks[at] == " " else at
+        if char == "\n":
+            line = at
+        if text.startswith("//", at):
+            token[at], close[at] = token[line], close[line]
+        else:
+            token[at] = token[at + 1] if char.isspace() else at
+            close[at] = (at if char in "#]" else close[single] if char == "'"
+                         else close[double] if char == '"' else close[at + 1])
+        single, single1 = (at + 1 if char == "'" else single1 if char == "\\" else single), single
+        double, double1 = (at + 1 if char == '"' else double1 if char == "\\" else double), double
+    return token, close, change
 
 
 def _other_cfg(hunk: list[tuple[str, str]]) -> str | None:
@@ -284,62 +320,68 @@ def _other_cfg(hunk: list[tuple[str, str]]) -> str | None:
     Cairo 2.18 has one such form, `#[cfg(...)]` with any whitespace and comments
     between its tokens; `cfg_attr`, `cfg!` and a second attribute in the same
     brackets do not compile."""
-    text = "".join(line + "\n" for _, line in hunk)
-    marks = "".join(mark * (len(line) + 1) for mark, line in hunk)
-
     # The hosted check is not visible and may match raw lines, so the literal form
     # is refused wherever a line adds it: in a comment, and as `#[cfg( test )]`.
     for mark, line in hunk:
         if mark == "+" and re.search(r"#\[cfg\((?!test\))", line):
             return f"cfg other than cfg(test): {line.strip()}"
 
-    def tokens(at: int):
-        return (m for m in _TOKEN.finditer(text, at) if not m.group().startswith("//"))
-
-    def changed(at: int, end: int) -> bool:
-        return bool(marks[at:end].strip(" "))
+    text = "".join(line + "\n" for _, line in hunk)
+    marks = "".join(mark * (len(line) + 1) for mark, line in hunk)
 
     def shown(at: int, end: int) -> str:
         return " ".join(text[at:end].split())[:200]
 
-    for sign in re.finditer("#", text):
-        at = sign.start()
-        words: list[str] = []
-        for token in tokens(at):
-            words.append(token.group())
-            end = token.end()
-            # An attribute holds no second `#`. Stopping there also keeps a hunk
-            # full of them from being read to its end once for each.
-            if (words[:3] != _CFG_TEST[:len(words)][:3] or words[-1] == "]"
-                    or words[-1] == "#" and len(words) > 1):
-                break
-        else:
-            end = len(text)
-        if (words[:3] != _CFG_TEST[:len(words)][:3] or words == _CFG_TEST
-                or not changed(at, end)):
-            continue
+    def cfg(at: int) -> tuple[int, str]:
+        """Where the attribute at this `#` ends, and why it is refused if the patch
+        changed any of it: "" for `cfg(test)` or no cfg."""
+        end = at
+        for i, word in enumerate(_CFG_TEST):
+            start = token[end]
+            after = start + len(word)
+            if start == len(text) and i < 3:
+                return start, "an attribute the hunk cuts off may be a cfg"
+            if not text.startswith(word, start) or (
+                    word.isalpha() and re.match(r"\w", text[after:after + 1])):
+                if i < 3:
+                    return start, ""
+                return min(close[end] + 1, len(text)), "cfg other than cfg(test)"
+            end = after
+        return end, ""
+
+    signs: list[int] = []
+    begin = 0
+    for _, line in hunk:
         # A hunk does not show whether it starts inside a string, so only a `//`
         # with no quote before the `#` is sure to be a comment.
-        before = text[text.rfind("\n", 0, at) + 1:at]
-        if "//" not in before or re.search("['\"]", before):
-            return ("cfg other than cfg(test): " if len(words) > 2 else
-                    "an attribute the hunk cuts off may be a cfg: ") + shown(at, end)
+        comment = re.match("[^'\"]*?(//[^'\"]*)", line)
+        for sign in re.finditer("#", line):
+            hidden = comment and comment.start(1) < sign.start() < comment.end()
+            if not hidden and not _PLAIN.match(line, sign.start()):
+                signs.append(begin + sign.start())
+        begin += len(line) + 1
+    if signs:
+        token, close, change = _ahead(text, marks)
+    for at in signs:
+        end, why = cfg(at)
+        if why and change[at] < end:
+            return f"{why}: {shown(at, end)}"
 
     # The hunk may start inside an attribute. Then its first tokens are all ones a
     # cfg can hold, up to a `]` that an item follows or to the end of the hunk.
     words = []
     end = len(text)
-    rest = tokens(0)
-    for token in rest:
-        word = token.group()
+    rest = (m for m in _TOKEN.finditer(text) if not m.group().startswith("//"))
+    for part in rest:
+        word = part.group()
         if not re.match(r"""[\w'":,()]""", word):
             item = next(rest, None)
             if word != "]" or item and not re.match(r"[^\W\d]|#", item.group()):
                 return None
-            end = token.end()
+            end = part.end()
             break
         words.append(word[0] if word[0] in "'\"" else word)
-    if _IN_CFG.search(" ".join(words)) and changed(0, end):
+    if _IN_CFG.search(" ".join(words)) and marks[:end].strip(" "):
         return f"an attribute that opens before the hunk may be a cfg: {shown(0, end)}"
     return None
 
