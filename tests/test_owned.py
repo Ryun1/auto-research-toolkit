@@ -254,6 +254,109 @@ def test_the_skills_directory_is_owned_wherever_it_is_configured(sandbox):
         assert validate_output_path(root, "inbox/result.md", Lanes(".*"), held)
 
 
+EVIDENCE = ("inbox/result.md", "data/artifacts/dump.jsonl")
+
+
+def _open_with(root, edit):
+    """The owned set of the domain at `root` with its config edited; both
+    places evidence goes must still take a file."""
+    toml = root / "domain.toml"
+    text = toml.read_text()
+    assert edit(text) != text
+    toml.write_text(edit(text))
+    config = DomainConfig.load(root)
+    held = owned.paths(config)
+    for name in EVIDENCE:
+        assert validate_output_path(root, name, Lanes(".*"), held)
+    # The record is owned whatever the setting did, and so are the other views.
+    assert {root / name for name in (
+        "state/entries", "state/claims", "data/runs", "inbox/INDEX.md",
+        "docs/log/Hypothesis Queue.md")} <= set(held)
+    return held
+
+
+@pytest.mark.parametrize("view", [
+    "", ".", "inbox", "INBOX", "./inbox/", "data", "data/artifacts", "DATA/Artifacts",
+    "docs/../inbox", "..", "to-inbox", "to-inbox/../data"])
+def test_a_view_never_closes_where_evidence_goes(sandbox, view):
+    """`view = ""` is the domain root: every memo and artifact was refused."""
+    root = sandbox.paths.root
+    (root / "to-inbox").symlink_to("inbox")
+    _open_with(root, lambda text: text.replace(
+        'view   = "docs/log/Harness Debt.md"', f'view = "{view}"'))
+
+
+@pytest.mark.parametrize("folder", ["INBOX", "Data", "to-inbox", "data/artifacts"])
+def test_a_skills_directory_never_closes_where_evidence_goes(sandbox, folder):
+    root = sandbox.paths.root
+    (root / "to-inbox").symlink_to("inbox")
+    _open_with(root, lambda text: text.replace(
+        'dir       = "docs/skills"', f'dir = "{folder}"'))
+
+
+@pytest.mark.parametrize("command", [
+    "python data/artifacts", "python DATA/artifacts", "python DATA/gen.py"])
+def test_a_script_argument_never_closes_where_evidence_goes(sandbox, command):
+    """`data/artifacts` does not exist until something lands there, and a
+    missing name where the script goes is taken for the script."""
+    root = sandbox.paths.root
+    (root / "data").mkdir(exist_ok=True)
+    (root / "data/gen.py").write_text("")
+    assert not (root / "data/artifacts").exists()
+    _open_with(root, lambda text: text.replace(
+        "[commands]\n", f'[commands]\ngen = "{command}"\n'))
+
+
+def test_members_that_cannot_be_read_never_close_where_evidence_goes(
+        sandbox, monkeypatch):
+    """`members = ["*"]` matches the inbox itself, and beside a directory the
+    disk will not open the whole match was kept."""
+    def refused(*args, **kwargs):
+        raise PermissionError("no")
+    root = sandbox.paths.root
+    (root / "data/artifacts").mkdir(parents=True)
+    (root / "other").mkdir()
+    monkeypatch.setattr(owned.members, "_expand", refused)
+    sandbox.members = ["*"]
+    held = owned.paths(sandbox)
+    assert root / "other" in held
+    for name in EVIDENCE:
+        assert validate_output_path(root, name, Lanes(".*"), held)
+
+
+def test_what_lies_inside_the_inbox_is_still_owned(sandbox):
+    root = sandbox.paths.root
+    held = _open_with(root, lambda text: text.replace(
+        'view   = "docs/log/Harness Debt.md"', 'view = "inbox/debt.md"'))
+    with pytest.raises(SchemaError, match="overlaps coordinator state"):
+        validate_output_path(root, "inbox/debt.md", Lanes(".*"), held)
+
+
+@pytest.mark.parametrize("folder", ["data", "data/artifacts", "inbox"])
+@pytest.mark.parametrize("table", ["evaluator", "holdout"])
+def test_what_scores_a_run_is_owned_whatever_it_holds(sandbox, table, folder):
+    """A list that says `data` means it: evidence there could move a score, or
+    show a slot the holdout."""
+    root = sandbox.paths.root
+    toml = root / "domain.toml"
+    toml.write_text(toml.read_text().replace(
+        "[commands]\n", '[commands]\nholdout = "bin/score"\n')
+        + f'\n[{table}]\nfiles = ["{folder}"]\n')
+    held = owned.paths(DomainConfig.load(root))
+    assert root / folder in held
+    with pytest.raises(SchemaError, match="overlaps coordinator state"):
+        validate_output_path(root, f"{folder}/new.md", Lanes(".*"), held)
+
+
+def test_the_records_own_directories_are_owned_wherever_they_lie(sandbox):
+    """A setting is dropped, never the record: a domain that keeps its entries
+    in the inbox may not have them written by a worker."""
+    root = sandbox.paths.root
+    toml = root / "domain.toml"
+    toml.write_text(toml.read_text().replace('"state/entries"', '"inbox"'))
+    assert root / "inbox" in owned.paths(DomainConfig.load(root))
+
+
 def test_the_librarian_and_a_person_still_write_skills(sandbox, store):
     """The distil phase and `ar skill distil` write through `skills.write`, which
     checks the skill against the record; a person edits the file. None of them
