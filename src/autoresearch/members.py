@@ -105,6 +105,8 @@ def _glob(root: pathlib.Path, pattern: str) -> list[pathlib.Path]:
     parent of a part with no wildcard too, so `domains/a` matched nothing where
     `domains` can be entered and not listed, and the member lost its rules."""
     parts = pathlib.PurePath(pattern).parts
+    if not parts:
+        raise ValueError(f"Unacceptable pattern: {pattern!r}")  # as pathlib says
     for part in parts:
         if "**" in part and part != "**":
             next(root.glob(part), None)     # refused by name before 3.13
@@ -128,7 +130,7 @@ def _is_wild(part: str) -> bool:
 def _reachable(path: pathlib.Path) -> bool:
     try:
         return path.exists()
-    except PermissionError:
+    except OSError:             # no permission, or a name too long for the disk
         return False
 
 
@@ -438,8 +440,9 @@ def rules_not_applied(config: DomainConfig) -> list[str]:
         and not same_dir(match, root))
     out = [f"{path} matches a member glob but is a checkout of another git "
            "repository, so it is not a member: this umbrella's shared tables and safety "
-           "rules are NOT applied in it -- keep it in this repository, or "
-           "narrow the glob" for path in nested]
+           "rules are NOT applied in it -- keep it in this repository, narrow "
+           "the glob, or remove it if it is a leftover session worktree"
+           for path in nested]
     out += [f"{directory} cannot be listed ({why}); a member in it runs "
             "without this umbrella's shared tables and safety rules"
             for directory, why in _unlistable(root, config.members)]

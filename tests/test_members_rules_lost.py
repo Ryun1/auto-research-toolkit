@@ -303,6 +303,16 @@ def test_a_glob_pathlib_refuses_is_refused_by_name(ruled):
         Workspace.load(ruled)
 
 
+@pytest.mark.parametrize("pattern, said", [
+    (".", "is not a valid glob"), ("./", "is not a valid glob"),
+    ("domains/" + "x" * 300, "matches no directory")])
+def test_a_glob_that_can_match_no_member_is_refused_by_name(ruled, pattern, said):
+    toml = ruled / "domain.toml"
+    toml.write_text(toml.read_text().replace("domains/*", pattern))
+    with pytest.raises(ConfigError, match=said):
+        Workspace.load(ruled)
+
+
 def test_an_unlistable_directory_beside_a_domain_is_not_its_problem(ruled, shut):
     other = member_domain(ruled / "other", ("M", "N"))
     shut(ruled / "domains")
