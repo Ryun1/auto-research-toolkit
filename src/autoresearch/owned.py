@@ -38,21 +38,19 @@ def paths(config) -> tuple[pathlib.Path, ...]:
     a mistake `ar validate` is there to name."""
     p, root = config.paths, config.paths.root
     store = Store(p.entries)
-    record = (p.entries, p.claims, p.runs, p.iterations,
-              *(root / view for view in render.view_paths(config)
-                if isinstance(view, str)))
+    record = (p.entries, p.claims, p.runs, p.iterations)
     evidence = (p.memos, root / "data/artifacts")
+    views = [root / view for view in render.view_paths(config)
+             if isinstance(view, str)]
     code = [root / name for name in _code(config)]
-    skills = root / config.skills.dir
     # Once each: a kit, a command and the evaluator often name one script, and
     # every file of an import is compared with the whole set.
     return tuple(dict.fromkeys((
         # What the domain is: its config, its goal, the checkout holding both.
         # `.git` is a file in a worktree, and its hooks run on every commit.
         root / CONFIG_NAME, p.goal, root / ".git",
-        # The record and the views drawn from it, and what is kept beside it.
-        # A promotion is a person's release of a suspect row; attempts and
-        # usage are the spend meters.
+        # The record, and what is kept beside it. A promotion is a person's
+        # release of a suspect row; attempts and usage are the spend meters.
         *record, *store.private, runs.promotions_dir(store),
         attempts.directory(config), usage.path(config),
         # The fetched record a target probe answers from.
@@ -60,14 +58,32 @@ def paths(config) -> tuple[pathlib.Path, ...]:
         # Session records, the stored target and the last benchmark revision
         # are all in `.ar/`; these three may be configured to lie elsewhere.
         root / ".ar", p.workspaces, p.receipts, p.holdout,
-        # What scores the next worker (#36), what no slot may hold (#38), and
-        # the rest of the domain's code the core runs.
-        *code, *_code_dirs(code, root, (*record, *evidence)),
-        # Agents load a skill as instructions, and `skills.write` is what
-        # checks one against the record. `dir = "."` would close the inbox.
-        *(() if _holds(skills, evidence) else (skills,)),
-        # A member is a domain of its own, with a record of its own.
-        *_members(config))))
+        *_leaving_open(evidence, (
+            *views,
+            # What scores the next worker (#36), what no slot may hold (#38),
+            # and the rest of the domain's code the core runs.
+            *code, *_code_dirs(code, root, (*record, *views, *evidence)),
+            # Agents load a skill as instructions, and `skills.write` is what
+            # checks one against the record.
+            root / config.skills.dir,
+            # A member is a domain of its own, with a record of its own.
+            *_members(config))))))
+
+
+def _leaving_open(evidence, settings) -> list[pathlib.Path]:
+    """`settings` without a path that is, or lies around, a place evidence goes.
+
+    One odd setting -- `view = ""`, `skills.dir = "INBOX"` or a link to the
+    inbox, `members = ["*"]` -- would refuse every memo and artifact. Compared
+    as an output is, so what would close the directory is what is dropped. Only
+    settings are asked: the record's own directories are owned wherever they
+    lie."""
+    open_ = [runs._spellings(path) for path in evidence]
+    return [path for path in settings
+            if not any(inner[:len(outer)] == outer
+                       for place in open_
+                       for inner, outer in zip(place, runs._spellings(path),
+                                               strict=True))]
 
 
 def _code(config) -> list[str]:
