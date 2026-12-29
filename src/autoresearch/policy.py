@@ -89,6 +89,65 @@ def _regex_hits(pattern: str, forms, flags: int = 0) -> bool:
             and any(re.search(pattern, form, flags) for form in forms))
 
 
+#: Where a name in a command may start and end. `*/deploy` names `bin/deploy;ls`
+#: and `bin/deploy>log`, not `bin/deployer`, `bin/deploy-all` or
+#: `bin/deploy.md`; a glob ending in `/`, a space or `)` has nothing to end.
+_NAME_STARTS = r"(?<![\w.+-])"
+_NAME_ENDS = r"(?:(?<![\w.+-])|(?![\w.+/-]))"
+#: What a glob is made of: a `**/` that is a whole path component, stars, a
+#: `[set]`, and text. An unclosed `[` is text, as `fnmatch` has it.
+_GLOB = re.compile(r"(?<![^/\s])\*\*/|\*+|\[!?\]?[^\]]*\]|[^*\[]+|\[")
+
+
+def _glob_regex(pattern: str, starts: str, ends: str, anywhere: bool) -> str:
+    """The glob `pattern` as a regex for `re.match`, for a name that `starts`
+    and `ends` there. `*` crosses a `/`, as in `fnmatch`, and `**/` may also
+    stand for no directory: `bin/**/deploy` names `bin/deploy`.
+
+    What stands between two stars is taken where it first occurs, once
+    (`(?>`), as `fnmatch.translate` does: a long command costs no backtracking."""
+    chunks = [""]
+    for token in _GLOB.findall(pattern):
+        if token.startswith("*"):
+            chunks.append(starts if token.endswith("/") else "")
+        else:                   # its end anchor is `\\Z`, or `\\z` from 3.14
+            chunks[-1] += re.sub(r"\\[Zz]$", "", fnmatch.translate(token))
+    first, rest = ("", chunks) if anywhere else (chunks[0], chunks[1:])
+    if not rest:
+        return f"(?s:{first}{ends})"
+    *middle, last = rest
+    return ("(?s:" + first + "".join(f"(?>.*?{chunk})" for chunk in middle)
+            + f".*?{last}{ends})")
+
+
+def _glob_in_command(pattern: str, forms) -> bool:
+    """Whether a glob that is not a regex names something in a command, given
+    in every spelling the other readings use, wherever it stands and whatever
+    follows it. Case is counted and ignored in turn, as for a regex."""
+    tokens = re.sub("['\"]", "", pattern).split()
+    each = [_spellings(token) for token in tokens]
+    patterns = {pattern, " ".join(tokens),
+                # `./b**` must not become `b**`, which names `bash`.
+                " ".join(bare if "/" in bare else typed for bare, typed, _ in each),
+                " ".join(explicit for *_, explicit in each)}
+    forms = {" ".join(form.split()) for form in forms}
+    regexes = [_glob_regex(spelled, _NAME_STARTS, _NAME_ENDS, anywhere=True)
+               for spelled in patterns]
+    return any(re.match(regex, form, flags) for regex in regexes
+               for form in forms for flags in (0, re.IGNORECASE))
+
+
+def _glob_in_path(pattern: str, forms) -> bool:
+    """Whether a glob that is not a regex names a path or a directory above
+    it, from the repository's root."""
+    pattern = re.sub("/+", "/", re.sub(r"^(?:\.?/+)+", "", pattern)).rstrip("/")
+    regexes = [_glob_regex(spelled, "(?<![^/])", "(?:/|$)", anywhere=False)
+               for spelled in {pattern, _spellings(pattern)[0]}]
+    return any(re.match(regex, form, flags) for regex in regexes
+               for form in {*forms, *(posixpath.normpath(f) for f in forms if f)}
+               for flags in (0, re.IGNORECASE))
+
+
 @dataclass(frozen=True)
 class Rule:
     kind: str
@@ -118,7 +177,9 @@ class Rule:
         pattern = self.pattern
         if self.regex_error():
             filled = re.sub(r"\[([^]])[^]]*\]", r"\1", pattern)
-            return (re.sub(r"[\\()|^$+{}[]", "", re.sub(r"[*?]", "x", filled)),)
+            probe = re.sub(r"[\\()|^$+{}[]", "", re.sub(r"[*?]", "x", filled))
+            # Nobody types or stages `a/secrets/`, but what is in it.
+            return (probe + "x" if probe.endswith("/") else probe,)
         return tuple(dict.fromkeys([
             pattern,
             pattern.replace("*", "x"),
@@ -152,15 +213,24 @@ class Policy:
         Matched as a glob and, if that never hits, as a regex -- the same
         dual reading check_command gives human_only, so a rule written as a
         regex is enforced, not silently inert (H24). A glob that is not a
-        regex (`*.pem`) has the first reading only.
+        regex (`*/secrets`) also refuses what lies inside what it names, as
+        the regex `secrets` does.
+
+        Only a leading `./` is dropped from a path, so that `.env` is refused
+        as `.env`. The path without any leading dot or slash is tried as well:
+        a `docs/x` rule has always refused `../docs/x`.
         """
         hits = []
         for path in paths:
-            norm = str(path).lstrip("./")
+            norm = re.sub(r"^(?:\./+)+", "", str(path))
+            forms = tuple(dict.fromkeys([norm, str(path).lstrip("./")]))
             for rule in self.forbidden_paths:
-                if (fnmatch.fnmatch(norm, rule.pattern)
-                        or norm.startswith(rule.pattern.rstrip("*").rstrip("/") + "/")
-                        or _regex_hits(rule.pattern, [norm])):
+                inside = rule.pattern.rstrip("*").rstrip("/") + "/"
+                if (any(fnmatch.fnmatch(form, rule.pattern)
+                        or form.startswith(inside) for form in forms)
+                        or _regex_hits(rule.pattern, forms)
+                        or (rule.regex_error() is not None
+                            and _glob_in_path(rule.pattern, forms))):
                     hits.append((norm, rule))
         if hits:
             raise PolicyError(
@@ -183,7 +253,9 @@ class Policy:
         too, so a rule written as a regex can catch an alias or a wrapper script.
         The brief this generalises spells the evasion out -- "no aliases, no
         scripts that call it" -- so the check must not be a bare equality test.
-        A glob that is not a regex (`*/deploy`) has the other readings only.
+        A glob that is not a regex (`*/deploy`) is searched for in the command
+        in its place (`_glob_in_command`): `bin/deploy --now` and `bin/deploy;ls`
+        run what it names.
 
         A rule also holds for the other spellings of its command: with paths
         shortened (`_spellings`) and case ignored, since macOS runs `bin/SUBMIT`
@@ -214,11 +286,9 @@ class Policy:
                     or _regex_hits(rule.pattern, [raw])
                     or _regex_hits(rule.pattern, [raw, bare, typed],
                                    re.IGNORECASE)
-                    # A regex is open at its end; a glob has to be told that
-                    # arguments may follow the command it names.
                     or (rule.regex_error() is not None
-                        and any(_reads(form, f"{rule.pattern} *")
-                                for form in (normalised, bare)))):
+                        and _glob_in_command(rule.pattern, (
+                            raw, normalised, bare, typed, explicit)))):
                 raise PolicyError(
                     f"refused: {raw!r} is human-only.\n  {rule.describe()}\n"
                     "  An agent may prepare and recommend this action, never take it.")
@@ -261,7 +331,10 @@ class Policy:
 
         failures: list[str] = []
         regex = "  (declare `example` if the pattern is a regex)"
-        report("forbidden_paths", lambda p, x: p.check_paths([x]), regex)
+        # A path is staged from the repository's root: `/docs` and `../docs`
+        # would prove a rule by a path that never comes.
+        report("forbidden_paths", lambda p, x: p.check_paths(
+            [re.sub(r"^(?:\.{0,2}/+)+", "", x)]), regex)
         report("never_push_remotes", lambda p, x: p.check_push(x))
         report("human_only", lambda p, x: p.check_command(x), regex)
         if self.spend_ceiling is not None:

@@ -168,6 +168,77 @@ def test_a_glob_that_is_not_a_regex_is_read_as_a_glob(pattern, refused, allowed)
         assert not _refuses(pattern, command)
 
 
+@pytest.mark.parametrize("pattern", [
+    "*/deploy", "**/deploy", "./**/deploy", "*//deploy", "*/./deploy",
+    "*/x/../deploy", "/**/deploy", "**/bin/**/deploy", "?*/deploy", "*/[dD]eploy"])
+@pytest.mark.parametrize("command", [
+    "bin/deploy", "./bin/deploy", "bin//deploy", "bin/./deploy", "BIN/DEPLOY",
+    "bin/x/../deploy", "/abs/bin/deploy", "sudo ./bin/deploy", "env X=1 bin/deploy",
+    "'bin/deploy'", 'bash -c "bin/deploy; ls"', 'bash -c "bin//deploy  --now"'])
+def test_a_glob_names_a_command_wherever_it_stands(pattern, command):
+    """A regex is open at both ends; the glob had to match the whole command."""
+    for rest in ("", " --now", ";ls", "; ls", "&&ls", ">log", "|tee", ")"):
+        assert _refuses(pattern, command + rest)
+
+
+@pytest.mark.parametrize("command", [
+    "bin/deployer", "bin/deployer --now", "bin/deploy-all", "bin/deploy.md",
+    "bin/deploy_all;ls", "bin/redeploy", "bin/deploy/run", "ls bin", "deployer"])
+@pytest.mark.parametrize("pattern", ["*/deploy", "**/deploy", "./**/deploy"])
+def test_a_glob_does_not_name_a_longer_name(pattern, command):
+    assert not _refuses(pattern, command)
+
+
+@pytest.mark.parametrize("pattern, command", [
+    ("**/deploy  --prod", "bin/deploy --prod x"), ("*/deploy '*'", "bin/deploy x"),
+    ("bin/**/deploy", "bin/deploy --now"), ("**/deploy", "deploy --now"),
+    ("*/deploy --env=", "bin/deploy --env=prod"), ("*/[!d]eploy", "bin/Deploy;ls"),
+    ("./b**", "cd x; ./bar")])
+def test_a_glob_is_respelled_as_a_command_is(pattern, command):
+    assert _refuses(pattern, command)
+
+
+def test_the_dot_of_a_glob_with_two_stars_is_not_dropped():
+    assert not _refuses("./b**", "bash x")
+
+
+def _stops(pattern, path):
+    policy = Policy.from_dict({"forbidden_paths": [{"pattern": pattern, "reason": "r"}]})
+    try:
+        policy.check_paths([path])
+    except PolicyError:
+        return True
+    return False
+
+
+@pytest.mark.parametrize("pattern, path", [
+    ("*/secrets", "a/secrets/key"), ("*/secrets", "a/b/secrets"),
+    ("**/secrets/", "a/secrets/key"), ("**/secrets/", "secrets/key"),
+    ("**/secrets/*", "secrets/key"), ("a/**/b", "a/b/c"), ("./**/secrets", "a/secrets/k"),
+    ("*.env", ".env"), (".env", ".env"), ("*.env", "./.env"), ("*.env", "a/.env"),
+    (r"^\.github/", ".github/x"), ("*.pem", "a//b/../k.pem"), ("*.pem", "k.PEM"),
+    ("*/./secrets", "a/secrets/key"), ("*/x/../secrets", "a/./secrets"),
+    # Refused before a leading dot was kept, and still.
+    ("docs/x", "../docs/x"), ("docs/x", ".docs/x"), ("env", ".env"),
+    ("docs/*", "/docs/x"), ("*.pem", "../k.pem")])
+def test_a_forbidden_path_is_refused_with_what_lies_inside(pattern, path):
+    assert _stops(pattern, path)
+
+
+@pytest.mark.parametrize("pattern, path", [
+    ("*/secrets", "a/secrets.md"), ("*/secrets", "secrets"), ("*/secrets", "a/mysecrets"),
+    ("**/secrets/", "a/secretsmanager/x"), ("*.pem", "a.pem.md"), ("a/**/b", "a/bc")])
+def test_a_forbidden_glob_does_not_name_a_longer_name(pattern, path):
+    assert not _stops(pattern, path)
+
+
+@pytest.mark.parametrize("pattern", ["/docs", "../docs", "./docs"])
+def test_a_path_nobody_stages_does_not_prove_a_rule(pattern):
+    """Matched from the repository's root, `/docs` never comes."""
+    assert "refuses nothing" in Policy.from_dict({"forbidden_paths": [
+        {"pattern": pattern, "reason": "r"}]}).selftest()[0]
+
+
 def test_a_glob_that_is_not_a_regex_does_not_hide_the_next_rule():
     policy = Policy.from_dict({"human_only": [
         {"pattern": "*/deploy", "reason": "r"},
@@ -199,7 +270,7 @@ def test_a_broken_regex_that_refuses_nothing_is_reported(kind, pattern):
 
 
 @pytest.mark.parametrize("pattern", ["*/deploy", "*/deploy *", "**/x/[ab]",
-                                     "*.pem", "?*/a", "*/[!a]b"])
+                                     "*.pem", "?*/a", "*/[!a]b", "**/x/"])
 def test_a_working_glob_is_not_reported(pattern):
     for kind in ("human_only", "forbidden_paths"):
         assert Policy.from_dict(
