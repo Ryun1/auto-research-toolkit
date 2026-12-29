@@ -496,6 +496,29 @@ def test_a_pointer_filed_before_the_file_goes_is_rewritten(
     assert _ar(corpus, "validate") == 0
 
 
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_new_file_of_the_name_keeps_its_own_pointers(
+        corpus, store, capsys, monkeypatch, gone):
+    """A peer wrote another file there right after the removal, and cited it."""
+    from autoresearch import relocate
+    source, act = corpus.paths.memos / "q24-swarm.json", "_check_moved" if gone else "_remove"
+    if gone:
+        _moved_by_an_older_core(corpus, store)
+    real = getattr(relocate, act)
+
+    def then_a_peer(*args):
+        real(*args)
+        source.write_text("a new file")
+        make_entry(store, "Q3", sources=[X])
+
+    monkeypatch.setattr(relocate, act, then_a_peer)
+    assert _ar(corpus, *RUN) == 0
+    out = capsys.readouterr().out
+    left = "Q2, Q3" if gone else "Q3"
+    assert f"a new {X} was written meanwhile, so what these cite is left as it is: {left}" in out
+    assert store.load("Q3").sources == [X] and source.read_text() == "a new file"
+
+
 def test_the_search_comes_after_the_move_and_cannot_fail_it(
         corpus, store, capsys, monkeypatch):
     from autoresearch import relocate
@@ -729,7 +752,7 @@ def test_a_later_file_of_the_same_name_keeps_the_old_pointers_out(corpus, store,
     _reused(corpus, store)
     said = _refused(corpus, store, capsys, *SECOND)
     assert f"was moved to {MOVED} on 2026-03-01, and Q3 may cite it" in said
-    assert "a source (Q3)" in said and "a memo" not in said and "Q4" not in said
+    assert "Q3: 'inbox/q24-swarm.json:12'" in said and "a memo" not in said and "Q4" not in said
     assert _ar(corpus, "entry", "amend", "Q3", "--drop-source", "inbox/q24-swarm.json:12",
                "--source", f"{MOVED}:12") == 0
     assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
@@ -754,7 +777,8 @@ def test_a_memo_that_means_the_earlier_file_has_a_remedy_too(corpus, store, caps
     entry.result.memo, entry.result.at = "inbox/q24-swarm.json", BEFORE
     store.save(entry)
     said = _refused(corpus, store, capsys, *SECOND)
-    assert "a memo (Q2): `ar close <id> --reopen --reopen-reason context --why" in said
+    assert "a memo (Q2), with `ar close <id> --reopen --reopen-reason context" in said
+    assert "--superseded-by" not in said
     assert f"--memo {MOVED} --summary" in said
     assert _ar(corpus, "close", "Q2", "--reopen", "--reopen-reason", "context",
                "--why", "its memo is the first file") == 0
@@ -789,7 +813,104 @@ def test_an_amend_of_any_core_shows_what_it_added(corpus, store, capsys, detail,
         assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
         assert store.load("Q3").sources == ["docs/second.json"]
     else:
-        assert "a source (Q3)" in _refused(corpus, store, capsys, *SECOND)
+        assert "Q3: 'inbox/q24-swarm.json'" in _refused(corpus, store, capsys, *SECOND)
+
+
+def _q3(corpus, store, sources, *details, gone=False):
+    """Q3 cites the first file; each of `details` is an amend since the move."""
+    from autoresearch.entries import Event
+    _reused(corpus, store)
+    entry = store.load("Q3")
+    entry.sources = sources
+    entry.history = [Event(AFTER, "amend", "s", detail) for detail in details]
+    store.save(entry)
+    if gone:
+        (corpus.paths.memos / "q24-swarm.json").unlink()
+        entry = store.load("Q4")
+        entry.sources = ["a.md"]
+        store.save(entry)
+
+
+X = "inbox/q24-swarm.json"
+
+
+@pytest.mark.parametrize("sources,detail,doubtful", [
+    ([f"{X}:40", f"{MOVED}:12"], f"set sources += ['{MOVED}:12'], sources -= ['{X}:12']",
+     [f"{X}:40"]),
+    ([X, "inbox/my-q24-swarm.json"], "set sources += ['inbox/my-q24-swarm.json']", [X]),
+    ([X, "inbox/sub/q24-swarm.json"], "set sources += ['inbox/sub/q24-swarm.json']", [X]),
+    ([f"{X}:12", f"{X}:3"], f"set sources += ['{X}:3']", [f"{X}:12"]),
+    ([f"{X}:12", f"{X}:3"], f"set sources=['{X}:12', '{X}:3'] (was ['{X}:12'])", [f"{X}:12"]),
+    ([f"{X}:12", MOVED], f"set sources=['{X}:12', '{MOVED}'] (was ['{X}:12'])", [f"{X}:12"]),
+    # Prose that looks like a list, and a list nobody can read, show nothing.
+    ([X], f"set observed=\"sources += ['{X}']\" (was '')", [X]),
+    ([X], f"set sources += ['{X}', ...]", [X]),
+    ([X], f"by hand: sources += ['{X}']", [X]),
+    (["a[1].md", X], f"set sources += ['a[1].md', '{X}']", []),
+    (["it's.md", X], f"set hypothesis += 'n', sources=[\"it's.md\", '{X}'] (was []): why", []),
+])
+def test_each_pointer_is_judged_by_itself(corpus, store, capsys, sources, detail, doubtful):
+    """The file name anywhere in an amend cleared all the entry's sources, and
+    the pointer beside it went to the second file without a word."""
+    _q3(corpus, store, sources, detail)
+    if not doubtful:
+        assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
+        assert store.load("Q3").sources[-1] == "docs/second.json"
+        return
+    said = _refused(corpus, store, capsys, *SECOND)
+    assert [line.strip() for line in said.splitlines() if line.startswith("    ")] \
+        == [f"Q3: {text!r}" for text in doubtful]
+
+
+def test_the_remedy_is_followed_for_one_pointer_at_a_time(corpus, store, capsys):
+    """Two old pointers in one entry: correcting the first, as the message says,
+    let the second be carried to a file it never meant."""
+    _q3(corpus, store, [f"{X}:12", f"{X}:40"])
+    for line, others in ((12, [40]), (40, [])):
+        said = _refused(corpus, store, capsys, *SECOND)
+        assert f"Q3: '{X}:{line}'" in said
+        assert all(f"Q3: '{X}:{other}'" in said for other in others)
+        assert _ar(corpus, "entry", "amend", "Q3", "--drop-source", f"{X}:{line}",
+                   "--source", f"{MOVED}:{line}") == 0
+    assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
+    assert store.load("Q3").sources == [f"{MOVED}:12", f"{MOVED}:40"]
+    assert store.load("Q4").sources == ["docs/second.json"]
+
+
+@pytest.mark.parametrize("sources,detail,carried", [
+    ([X, "inbox/sub/q24-swarm.json"], "set sources += ['inbox/sub/q24-swarm.json']", True),
+    ([f"{X}:12", f"{X}:3"], f"set sources += ['{X}:3']", False),
+    ([X], f"set sources += ['{X}', ...]", False)])
+def test_a_gone_file_is_judged_by_each_pointer_too(
+        corpus, store, capsys, sources, detail, carried):
+    _q3(corpus, store, sources, detail, gone=True)
+    if carried:
+        assert _ar(corpus, *RUN) == 0
+        assert store.load("Q3").sources == [MOVED, "inbox/sub/q24-swarm.json"]
+    else:
+        _refuses_the_gone_source(corpus, store, capsys, "Q3")
+
+
+def test_the_memo_of_a_retired_entry_has_a_remedy(corpus, store, capsys):
+    """`superseded` is refused without the entry that replaced it."""
+    _reused(corpus, store)
+    entry = store.load("Q3")
+    entry.sources = []
+    store.save(entry)
+    assert _ar(corpus, "claim", "Q3") == 0
+    close_it = ("close", "Q3", "superseded", "--superseded-by", "Q4", "--summary", "covered")
+    assert _ar(corpus, *close_it, "--memo", X) == 0
+    entry = store.load("Q3")
+    entry.result.at = BEFORE
+    store.save(entry)
+    said = _refused(corpus, store, capsys, *SECOND)
+    assert "Q3: the verdict `superseded` also needs `--superseded-by" in said
+    assert _ar(corpus, "close", "Q3", "--reopen", "--reopen-reason", "context",
+               "--why", "its memo is the first file") == 0
+    assert _ar(corpus, "claim", "Q3") == 0
+    assert _ar(corpus, *close_it, "--memo", MOVED) == 0
+    assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
+    assert store.load("Q3").result.memo == MOVED
 
 
 @pytest.mark.parametrize("created,carried", [
@@ -806,7 +927,7 @@ def test_a_date_without_a_time_is_a_time(corpus, store, capsys, created, carried
     if carried:
         assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
     else:
-        assert "a source (Q4)" in _refused(corpus, store, capsys, *SECOND)
+        assert "Q4: 'inbox/q24-swarm.json'" in _refused(corpus, store, capsys, *SECOND)
 
 
 def _begun(corpus, monkeypatch):

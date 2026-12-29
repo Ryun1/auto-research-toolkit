@@ -25,6 +25,7 @@ named.
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import filecmp
 import os
@@ -49,6 +50,11 @@ _AFTER = r"""[;,:#"'`)\]}>|]|\.?$|\.(?=[\s;,:"'`)\]}>|])"""
 #: Citations that are only named may stand after more, and before more.
 _BEFORE_NAMED = re.compile(r"[^\w./~-]")
 _AFTER_NAMED = r"(?![\w/~-]|\.\w)"
+_STRING = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+_VALUE = rf"(?:{_STRING}|\[(?:{_STRING}(?:, {_STRING})*)?\]|[^\s,()'\"\[\]]+)"
+#: One change of an amend event: `sources += ['a']`, or `sources=['a'] (was [])`
+#: as older cores wrote it.
+_CHANGE = re.compile(rf"([\w.]+)(=| \+= | -= )({_VALUE})(?: \(was ({_VALUE})\))?", re.DOTALL)
 #: What a domain, this one or another of the workspace, keeps for itself.
 _KEPT_FOR_ITSELF = frozenset({".ar", ".cache", ".locks"})
 #: How far back a path that ends here can begin.
@@ -263,35 +269,52 @@ def _moves(entries, old: str) -> list[tuple[dt.datetime, str]]:
         if event.kind == "relocate" and event.detail.startswith(head))
 
 
-def _is_older(entry, field: str, moved: dt.datetime, name: str) -> bool:
-    """Whether the record shows a pointer in `field` to be no newer than
-    `moved`. A newer one means a later file of the same name, so any amend
-    since that says the name leaves it open."""
-    if field == "result.memo":
-        return _when(entry.result.at, last=True) <= moved
-    return _when(entry.created, last=True) <= moved and not any(
-        event.kind == "amend" and name in event.detail and _when(event.at) >= moved
-        for event in entry.history)
+def _citing(entry, pointers: _Pointers, root: pathlib.Path) -> list[tuple[str, str]]:
+    """Each pointer to the file in `entry`: its field, and the text it is in."""
+    memo = entry.result.memo or "" if entry.result is not None else ""
+    return [(field, text) for field, text in
+            (*(("sources", source) for source in entry.sources), ("result.memo", memo))
+            if pointers.rewrite(text, root, "")[1]]
 
 
-def _is_newer(entry, field: str, moved: dt.datetime, name: str) -> bool:
-    """Whether the record shows it to be newer. An amend shows that only by
-    adding the pointer; older cores wrote the whole list, before and after."""
+def _added(detail: str) -> set[str] | None:
+    """The sources an amend added, or None where its text cannot be read."""
+    out, at = set(), len("set ")
+    while detail.startswith("set ") and (change := _CHANGE.match(detail, at)):
+        name, how, value, was = change.groups()
+        if name == "sources" and how != " -= ":
+            try:
+                out |= set(ast.literal_eval(value)) - set(ast.literal_eval(was or "[]"))
+            except (ValueError, SyntaxError):
+                return None
+        at = change.end()
+        if at == len(detail) or detail.startswith(": ", at):        # and the reason
+            return out
+        if not detail.startswith(", ", at):
+            return None
+        at += len(", ")
+    return None
+
+
+def _is_newer(entry, field: str, text: str, moved: dt.datetime, name: str) -> bool | None:
+    """Whether the pointer `text` was recorded after `moved`, and so means a
+    later file of the same name. None where the record does not show it.
+
+    Asked of one pointer, never of a field: an amend that corrects `x.md:12`
+    says nothing of the `x.md:40` beside it."""
     if field == "result.memo":
-        return _when(entry.result.at) > moved
-    if _when(entry.created) > moved:
-        return True
-    for event in entry.history:
-        if event.kind != "amend" or _when(event.at) < moved:
-            continue
-        for added in re.findall(r"\bsources \+= (\[.*?\])", event.detail, re.DOTALL):
-            if name in added:
-                return True
-        for new, was in re.findall(r"\bsources=(\[.*?\]) \(was (\[.*?\])\)",
-                                   event.detail, re.DOTALL):
-            if name in new and name not in was:
-                return True
-    return False
+        first, last = _when(entry.result.at), _when(entry.result.at, last=True)
+    else:
+        first, last = _when(entry.created), _when(entry.created, last=True)
+        amends = [event.detail for event in entry.history
+                  if event.kind == "amend" and _when(event.at) >= moved]
+        added = [_added(detail) for detail in amends]
+        if any(text in sources for sources in added if sources):
+            return True
+        if first <= moved and any(sources is None and name in detail
+                                  for sources, detail in zip(added, amends, strict=True)):
+            return None
+    return True if first > moved else False if last <= moved else None
 
 
 def _check_moved(entries, citing, source, src, target, old: str, new: str) -> None:
@@ -308,9 +331,9 @@ def _check_moved(entries, citing, source, src, target, old: str, new: str) -> No
         raise AutoresearchError(missing)
     moves = _moves(entries, old)
     if moves and moves[0][1] == new:
-        citing = [(entry, fields) for entry, fields in citing
-                  if not all(_is_older(entry, field, moves[0][0], src.name)
-                             for field in fields)]
+        citing = [(entry, found) for entry, found in citing
+                  if any(_is_newer(entry, *pointer, moves[0][0], src.name) is not False
+                         for pointer in found)]
         if not citing:
             return
     if not citing:
@@ -353,33 +376,34 @@ def _check_reused(entries, citing, root, src, target, old: str, new: str) -> Non
     if not moves or moves[0][1] == new or _same(src, root / moves[0][1]):
         return
     when, where = moves[0]
-    doubtful = {"sources": [], "result.memo": []}
-    for entry, fields in citing:
-        for field in fields:
-            if not _is_newer(entry, field, when, src.name):
-                doubtful[field].append(entry.id)
-    if not any(doubtful.values()):
+    doubtful = [(entry, field, text) for entry, found in citing for field, text in found
+                if not _is_newer(entry, field, text, when, src.name)]
+    if not doubtful:
         return
-    there = (root / where).is_file()
+    ids = dict.fromkeys(entry.id for entry, _, _ in doubtful)
     said = [
         f"The record says that {old} was moved to {where} on {when:%Y-%m-%d}, and "
-        f"{', '.join(dict.fromkeys(sum(doubtful.values(), [])))} may cite it from "
-        "before that. " + ("The two files now differ." if there else
-                           f"{where} is gone: restore it first, e.g. from git."),
+        f"{', '.join(ids)} may cite it from before that. "
+        + ("The two files now differ." if (root / where).is_file() else
+           f"{where} is gone: restore it first, e.g. from git."),
         "If that relocation was interrupted and one of the two was edited since, "
         "copy the one to keep over the other and run this again with "
         f"--to {where}.",
-        f"If {old} is another file, first point these at the file they mean:"]
-    if ids := doubtful["sources"]:
+        f"If {old} is another file, first point each of these at the file it means:"]
+    if sources := [f"    {entry.id}: {text!r}" for entry, field, text in doubtful
+                   if field == "sources"]:
+        said += [
+            "  a source, with `ar entry amend <id> --drop-source <old> --source "
+            f"<new>`; one that means today's {old} is dropped and added as it is",
+            *sources]
+    if memos := [entry for entry, field, _ in doubtful if field == "result.memo"]:
         said.append(
-            f"  a source ({', '.join(ids)}): `ar entry amend <id> --drop-source "
-            f"<old> --source <new>`; one that means today's {old} is dropped and "
-            "added as it is")
-    if ids := doubtful["result.memo"]:
-        said.append(
-            f"  a memo ({', '.join(ids)}): `ar close <id> --reopen "
-            f"--reopen-reason context --why ...`, `ar claim <id>`, then `ar close "
-            f"<id> <verdict> --memo {where} --summary ...`")
+            f"  a memo ({', '.join(entry.id for entry in memos)}), with `ar close <id> "
+            "--reopen --reopen-reason context --why ...`, `ar claim <id>`, then `ar "
+            f"close <id> <verdict> --memo {where} --summary ...`")
+        if retired := [entry.id for entry in memos if entry.status == "superseded"]:
+            said.append(f"    {', '.join(retired)}: the verdict `superseded` also needs "
+                        "`--superseded-by <the entry that replaced it>`")
     raise AutoresearchError("\n".join(said))
 
 
@@ -518,8 +542,8 @@ def relocate(config, source: str, dest: str | None, session: str, why: str) -> d
 
     pointers = _Pointers(src)
     entries = store.all()
-    citing = [(entry, fields) for entry in entries
-              if (fields := _repoint(entry, pointers, root, new_rel))]
+    citing = [(entry, found) for entry in entries
+              if (found := _citing(entry, pointers, root))]
     if gone:
         _check_moved(entries, citing, source, src, target, old_rel, new_rel)
     else:
@@ -528,12 +552,19 @@ def relocate(config, source: str, dest: str | None, session: str, why: str) -> d
             _copy(src, target)
 
     # Past every refusal: rewrite, then re-render, then remove the source.
-    def rewrite(hint: str) -> dict[str, int]:
-        """Every pointer the store holds now, and how many in each entry."""
+    left = []
+
+    def rewrite(hint: str, removed: bool) -> dict[str, int]:
+        """Every pointer the store holds now, and how many in each entry. Once
+        the source is `removed`, a file of its name is another one, and who
+        cites it now may mean that: looked at before each save."""
         done = {}
         for entry in store.all():
             fields = _repoint(entry, pointers, root, new_rel)
             if not fields:
+                continue
+            if removed and src.exists():
+                left.append(entry.id)
                 continue
             entry.history.append(Event(
                 _now(), "relocate", session,
@@ -549,14 +580,15 @@ def relocate(config, source: str, dest: str | None, session: str, why: str) -> d
         return done
 
     again = "run the same command again to finish"
-    counts = rewrite(again if gone else f"the file is kept under both names: {again}")
+    counts = rewrite(again if gone else f"the file is kept under both names: {again}",
+                     removed=gone)
     render.write_views(config, store.all(), leaving=listed)
     if not gone:
         _remove(src, target, old_rel, new_rel)
         # What a peer filed since the first pass read the store cites a file
         # that was there. This pass is short, unlike the search below.
         if late := rewrite(f"the file is moved: copy {new_rel} back to {old_rel} "
-                           f"and {again}"):
+                           f"and {again}", removed=True):
             counts = {id: counts.get(id, 0) + late.get(id, 0) for id in {**counts, **late}}
             render.write_views(config, store.all())
     try:
@@ -565,7 +597,7 @@ def relocate(config, source: str, dest: str | None, session: str, why: str) -> d
         still, unsearched = [], f"{type(exc).__name__}: {exc}"
     return {"from": old_rel, "to": new_rel, "moved": not gone,
             "pointers": sum(counts.values()), "entries": sorted(counts),
-            "citing": still, "unsearched": unsearched,
+            "left": left, "citing": still, "unsearched": unsearched,
             "leftover": [path.relative_to(root).as_posix()
                          for path in sorted(target.parent.glob(".relocate.*.tmp"))]}
 
@@ -599,6 +631,9 @@ def _command(args):
     print(f"rewrote {result['pointers']} pointer(s) across "
           f"{len(result['entries'])} entry(ies): "
           + (", ".join(result["entries"]) if result["entries"] else "none"))
+    if result["left"]:
+        print(f"a new {result['from']} was written meanwhile, so what these cite is "
+              f"left as it is: {', '.join(result['left'])}")
     if result["citing"]:
         print(f"not rewritten, still citing {result['from']}:")
         for line in result["citing"]:
