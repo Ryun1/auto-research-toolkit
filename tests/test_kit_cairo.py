@@ -8,6 +8,7 @@ reproducing what the hand-written parsers measured.
 import json
 import pathlib
 import subprocess
+import sys
 
 import pytest
 
@@ -239,6 +240,147 @@ def test_a_cfg_is_found_where_git_sees_the_line():
     for line in ("let x = 1;\x0c#[cfg(feature: 'x')]", "++ #[cfg(feature: 'x')]"):
         patch = headers("a/src/a.cairo", "b/src/a.cairo", f"@@ -0,0 +1 @@\n+{line}\n")
         assert "cfg other than" in cairo.check_patch(patch, ["src/*"])
+
+
+def cfg_check(body):
+    """check_patch on one hunk of an existing file with this body."""
+    marks = [line[:1] for line in body.splitlines()]
+    old, new = (sum(m in keep for m in marks) for keep in (" -", " +"))
+    patch = headers("a/src/a.cairo", "b/src/a.cairo", f"@@ -9,{old} +9,{new} @@\n{body}")
+    return cairo.check_patch(patch, ["src/*"])
+
+
+# Scarb 2.18.0 was seen to compile the item below each `live` form in some builds
+# and not in others. The rest do not condition it, and are refused all the same.
+@pytest.mark.parametrize("body", [
+    "+#[cfg(feature: 'x')]\n",                                          # live
+    "+#[ cfg(feature: 'x')]\n",                                         # live
+    "+#[cfg (feature: 'x')]\n",                                         # live
+    "+# [\tcfg\r(feature: 'x')]\n",                                     # live
+    "+#[cfg(feature: \"x\")]\n",                                        # live
+    "+#[cfg(not(test))]\n",                                             # live
+    "+#[cfg(test, feature: 'x')]\n",                                    # live
+    "+#[cfg(test)] #[cfg(feature: 'x')]\n",                             # live
+    "+#[\n+cfg\n+(\n+feature\n+:\n+'x'\n+)\n+]\n",                      # live
+    "+#[ // a\n+cfg( /// b )]\n+feature: 'x')]\n",                      # live
+    "+fn s() -> felt252 { '//' } #[cfg(feature: 'x')]\n",               # live
+    "+fn s() -> felt252 { '\\'//' } #[cfg(feature: 'x')]\n",            # live
+    " fn s() -> felt252 { 'a\n+//' } #[cfg(feature: 'x')]\n",           # live
+    "+//' } #[cfg(feature: 'x')]\n",               # live, if a string is open above
+    " #[cfg(\n+    feature: 'x'\n )]\n",                                 # live
+    " #[\n-inline\n+cfg(feature: 'x')\n ]\n",                           # live
+    " #[cfg(\n-    test,\n     feature: 'x'\n )]\n",                      # live
+    "+#[cfg(test), cfg(feature: 'x')]\n",
+    "+// once behind #[cfg(feature: 'x')]\n",      # the hosted check may read raw lines
+    "+#[cfg( test )]\n",
+    "+#[cfg]\n",
+])
+def test_a_cfg_is_refused_however_it_is_laid_out(body):
+    got = cfg_check(body + " fn f() {}\n")
+    assert got and got.startswith("cfg other than cfg(test): "), got
+
+
+@pytest.mark.parametrize("body", [
+    " fn f() {}\n+#\n",
+    " fn f() {}\n+#[\n+// why\n",
+    "+cfg(feature: 'x')\n ]\n fn f() {}\n",
+    "+    feature: 'x'\n )]\n fn f() {}\n",
+    "+    not(\n     test\n     )\n )]\n #[inline]\n",
+    "     test,\n+    target: 'lib',\n",
+])
+def test_an_attribute_the_hunk_shows_part_of_is_refused_if_it_may_be_a_cfg(body):
+    got = cfg_check(body)
+    assert got and "may be a cfg" in got, got
+
+
+@pytest.mark.parametrize("body", [
+    "+#[cfg(test)]\n+mod tests {}\n",
+    "+#[ cfg( // only here\n+test ) ]\n+mod tests {}\n",
+    " #[cfg(feature: 'x')]\n+#[inline]\n fn f() {}\n",
+    " #[cfg(\n     feature: 'x'\n )]\n fn f() {\n+    g();\n }\n",
+    "     feature: 'x'\n )]\n fn f() {\n+    g();\n }\n",
+    "+let n = 'a'; // lead #\n fn f() {}\n",
+    "+let s = \"## a #[b] #\";\n",
+    "+#[derive(Copy, Drop)]\n+struct S { cfg: u8 }\n",
+    "+#[should_panic(expected: 'cfg')]\n",
+    "+#[derive(\n+    Copy,\n",
+    "     Copy,\n+    Drop,\n )]\n struct S {}\n",
+    "+let cfg = config();\n+let s = ntt(s1, @cfg);\n",
+    "+fn cfg(x: u8) -> u8 { x }\n+let y = cfg(1);\n",
+    "+    a,\n+    f(b, c)\n ];\n let x = 1;\n",
+    "     test,\n+    gas,\n     feature,\n",
+    "+    not(a, b)];\n",
+    "-#[cfg(feature: 'x')]\n fn f() {}\n",
+])
+def test_code_that_adds_no_other_cfg_is_not_refused(body):
+    assert cfg_check(body) is None
+
+
+NO_NEWLINE = "\\ No newline at end of file\n"
+
+
+@pytest.mark.parametrize("hunks", [
+    f"@@ -2 +2,3 @@\n fn b() {{}}\n+#[cf\n{NO_NEWLINE}+g(feature: 'x')] fn f() {{}}\n",
+    f"@@ -2 +2,2 @@\n fn b() {{}}\n+#[cf\n{NO_NEWLINE}@@ -3,0 +4 @@\n+g(feature: 'x')] fn f() {{}}\n",
+    f"@@ -2 +2,2 @@\n+#[cf\n{NO_NEWLINE}-fn b() {{}}\n{NO_NEWLINE}+g(feature: 'x')] fn f() {{}}\n",
+    f"@@ -1,2 +1 @@\n-fn a() {{}}\n{NO_NEWLINE} fn b() {{}}\n",
+])
+def test_nothing_follows_the_end_of_the_file(hunks):
+    """git joins the lines around the marker, across hunks too: the kit would see
+    `#[cf` and `g(feature: 'x')]` where the file has a cfg."""
+    assert "after the end of the file" in cairo.check_patch(
+        headers("a/src/a.cairo", "b/src/a.cairo", hunks), ["src/*"])
+
+
+@pytest.mark.parametrize("hunk, after", [
+    (f"@@ -2 +2,2 @@\n-fn b() {{}}\n{NO_NEWLINE}+fn c() {{}}\n+fn d() {{}}\n",
+     "fn c() {}\nfn d() {}\n"),
+    (f"@@ -2 +2,2 @@\n-fn b() {{}}\n{NO_NEWLINE}+fn b() {{}}\n+fn c() {{}}\n{NO_NEWLINE}",
+     "fn b() {}\nfn c() {}"),
+    (f"@@ -1,2 +1,2 @@\n-fn a() {{}}\n+fn c() {{}}\n fn b() {{}}\n{NO_NEWLINE}",
+     "fn b() {}"),
+])
+def test_a_file_that_ends_without_a_newline_passes_and_lands(tmp_path, hunk, after):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.cairo").write_text("fn a() {}\nfn b() {}")
+    patch = headers("a/src/a.cairo", "b/src/a.cairo", hunk)
+    assert cairo.check_patch(patch, ["src/*"]) is None
+    assert cairo.apply_patch(tmp_path, patch) is None
+    assert (tmp_path / "src" / "a.cairo").read_text().endswith("}\n" + after)
+
+
+@pytest.mark.parametrize("body", [
+    "+//#\n" * 52_000,
+    "+" + "//#" * 40_000 + "\n" + "+//\n" * 30_000,
+    "+x\n " + "#[cfg(\\\"" * 32_000 + "\n",
+    " // #[ cfg (\n" * 10_000 + "+" + "a " * 60_000 + "\n",
+    "+//#\n" * 26_000 + " [cfg(" + "a " * 60_000 + "\n",
+], ids=["comments", "one-line", "strings", "commented-cfgs", "shared-tail"])
+def test_the_time_to_read_a_patch_grows_with_its_size(body):
+    """At the size cap a check takes under a second of CPU time. One that reads on
+    from each `#` takes minutes; the child is killed after 20 s of CPU, which a
+    busy machine does not use up."""
+    marks = [line[:1] for line in body.split("\n")[:-1]]
+    old, new = (sum(m in keep for m in marks) for keep in (" -", " +"))
+    patch = headers("a/src/a.cairo", "b/src/a.cairo", f"@@ -9,{old} +9,{new} @@\n{body}")
+    assert 200_000 < len(patch) <= cairo.MAX_PATCH_BYTES
+    child = ("import resource, sys; resource.setrlimit(resource.RLIMIT_CPU, (20, 20)); "
+             "sys.path.insert(0, sys.argv[1]); import cairo; "
+             "cairo.check_patch(sys.stdin.read(), ['src/*'])")
+    done = subprocess.run([sys.executable, "-c", child, str(pathlib.Path(cairo.__file__).parent)],
+                          input=patch, text=True, capture_output=True)
+    assert done.returncode == 0, done.stderr or "over 20 s of CPU time"
+
+
+def test_a_file_named_by_two_sections_is_refused():
+    """git applies both: the first is harmless, the second only deletes, and the
+    file they leave has a live cfg (built with Scarb 2.18.0)."""
+    first = ("@@ -1 +1,8 @@\n+#[\n+inline\n+\n+\n+\n+cfg(feature: 'x')]\n"
+             "+fn f() {}\n fn ok() {}\n")
+    second = "@@ -2,2 +2 @@\n-inline\n \n"
+    parts = [headers("a/src/a.cairo", "b/src/a.cairo", hunk) for hunk in (first, second)]
+    assert [cairo.check_patch(part, ["src/*"]) for part in parts] == [None, None]
+    assert "two file sections" in cairo.check_patch("".join(parts), ["src/*"])
 
 
 def test_touched_lists_each_path_once_or_raises():
