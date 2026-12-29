@@ -42,7 +42,8 @@ def paths(config) -> tuple[pathlib.Path, ...]:
     evidence = (p.memos, root / "data/artifacts")
     views = [root / view for view in render.view_paths(config)
              if isinstance(view, str)]
-    code = [root / name for name in _code(config)]
+    # `scored` is what scores the next worker (#36) and what no slot may hold (#38).
+    scored, scripts = ([root / name for name in names] for names in _code(config))
     # Once each: a kit, a command and the evaluator often name one script, and
     # every file of an import is compared with the whole set.
     return tuple(dict.fromkeys((
@@ -57,12 +58,12 @@ def paths(config) -> tuple[pathlib.Path, ...]:
         challenge.snapshot_path(root).parent,
         # Session records, the stored target and the last benchmark revision
         # are all in `.ar/`; these three may be configured to lie elsewhere.
-        root / ".ar", p.workspaces, p.receipts, p.holdout,
+        root / ".ar", p.workspaces, p.receipts, p.holdout, *scored,
         *_leaving_open(evidence, (
             *views,
-            # What scores the next worker (#36), what no slot may hold (#38),
-            # and the rest of the domain's code the core runs.
-            *code, *_code_dirs(code, root, (*record, *views, *evidence)),
+            # The rest of the domain's code the core runs.
+            *scripts, *_code_dirs([*scored, *scripts], root,
+                                  (*record, *views, *evidence)),
             # Agents load a skill as instructions, and `skills.write` is what
             # checks one against the record.
             root / config.skills.dir,
@@ -76,8 +77,8 @@ def _leaving_open(evidence, settings) -> list[pathlib.Path]:
     One odd setting -- `view = ""`, `skills.dir = "INBOX"` or a link to the
     inbox, `members = ["*"]` -- would refuse every memo and artifact. Compared
     as an output is, so what would close the directory is what is dropped. Only
-    settings are asked: the record's own directories are owned wherever they
-    lie."""
+    settings are asked: the record's own directories, and what the evaluator
+    and the holdout list, are owned wherever they lie."""
     open_ = [runs._spellings(path) for path in evidence]
     return [path for path in settings
             if not any(inner[:len(outer)] == outer
@@ -86,9 +87,10 @@ def _leaving_open(evidence, settings) -> list[pathlib.Path]:
                                                strict=True))]
 
 
-def _code(config) -> list[str]:
-    """The evaluator, the holdout, the scripts of each command, target probe
-    and brain, and each plugin's module, relative to the domain root."""
+def _code(config) -> tuple[list[str], list[str]]:
+    """What the evaluator and the holdout list, then the scripts of each
+    command, target probe and brain and each plugin's module, all relative to
+    the domain root."""
     root = config.paths.root
     commands = {name: command for name, command in config.commands.items()
                 if isinstance(command, str)}
@@ -97,12 +99,12 @@ def _code(config) -> list[str]:
         argvs.append(config.goal.target.source.split())
     argvs += [spec for spec in config.brain.values() if isinstance(spec, list)]
     modules = [name.split(".")[0] for name in config.plugins]
-    return [*_listed(evaluator.files, config, commands),
-            *_listed(holdout.files, config, commands),
-            *(token for argv in argvs for token in _scripts(root, argv)),
-            # Both shapes a module may take, whichever exists: a package
-            # planted beside `tools.py` would be imported in its place.
-            *modules, *(f"{name}.py" for name in modules)]
+    return ([*_listed(evaluator.files, config, commands),
+             *_listed(holdout.files, config, commands)],
+            [*(token for argv in argvs for token in _scripts(root, argv)),
+             # Both shapes a module may take, whichever exists: a package
+             # planted beside `tools.py` would be imported in its place.
+             *modules, *(f"{name}.py" for name in modules)])
 
 
 def _listed(files, config, commands) -> list[str]:

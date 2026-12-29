@@ -388,7 +388,7 @@ def test_a_peer_holding_an_entry_leaves_every_pointer_open(
     monkeypatch.setattr(Store, "save", save)
     assert _ar(corpus, *RUN) == 2
     said = capsys.readouterr().err
-    assert "held by a peer" in said and "Run the same command again" in said
+    assert "held by a peer" in said and "run the same command again" in said
     assert store.load("Q1").sources == [MOVED]
     assert store.load("Q2").result.memo == "inbox/q24-swarm.json"
     assert (corpus.paths.root / MOVED).read_bytes() \
@@ -427,6 +427,149 @@ def test_a_source_that_changes_meanwhile_is_kept(corpus, store, capsys, monkeypa
     assert _ar(corpus, *RUN) == 2
     assert "changed while it was being moved" in capsys.readouterr().err
     assert source.read_text() == "a peer wrote this"
+    monkeypatch.undo()
+    (corpus.paths.root / MOVED).write_text(source.read_text())
+    assert _ar(corpus, *RUN) == 0
+    assert (corpus.paths.root / MOVED).read_text() == "a peer wrote this"
+
+
+@pytest.mark.parametrize("removed", ["inbox/q24-swarm.json", MOVED])
+def test_a_file_removed_by_a_peer_meanwhile_is_a_message(
+        corpus, store, capsys, monkeypatch, removed):
+    import shutil
+
+    from autoresearch import render
+    root, real = corpus.paths.root, render.write_views
+
+    def write_views(*args, **kwargs):
+        (root / removed).unlink()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(render, "write_views", write_views)
+    assert _ar(corpus, *RUN) == 2
+    said = capsys.readouterr().err
+    assert f"{removed} was removed by somebody else while" in said
+    monkeypatch.undo()
+    if removed == MOVED:
+        assert f"copy inbox/q24-swarm.json to {MOVED} and run" in said
+        shutil.copy(root / "inbox/q24-swarm.json", root / MOVED)
+    assert _ar(corpus, *RUN) == 0
+    assert store.load("Q2").result.memo == MOVED and (root / MOVED).is_file()
+    assert _ar(corpus, "validate") == 0
+
+
+def test_a_source_a_peer_moved_first_is_a_message(corpus, store, capsys, monkeypatch):
+    """Two runs at once: the other one finished between the look and the read."""
+    from autoresearch import relocate
+    root = corpus.paths.root
+    (root / MOVED).parent.mkdir(parents=True)
+    (root / MOVED).write_bytes((root / "inbox/q24-swarm.json").read_bytes())
+    real = relocate.filecmp.cmp
+
+    def cmp(source, target, shallow):
+        source.unlink()
+        return real(source, target, shallow=shallow)
+
+    monkeypatch.setattr(relocate.filecmp, "cmp", cmp)
+    assert _ar(corpus, *RUN) == 2
+    assert "was removed by somebody else" in capsys.readouterr().err
+
+
+def test_a_pointer_filed_before_the_file_goes_is_rewritten(
+        corpus, store, capsys, monkeypatch):
+    """The search ran between the last rewrite and the removal, 15 seconds on a
+    large record; what was filed meanwhile dangled and the run said "moved"."""
+    from autoresearch import render
+    from autoresearch.entries import Store
+    real, filed = render.write_views, []
+
+    def write_views(*args, **kwargs):
+        if not filed:
+            filed.append(1)
+            make_entry(Store(store.dir), "Q3", sources=["inbox/q24-swarm.json:3"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(render, "write_views", write_views)
+    assert _ar(corpus, *RUN) == 0
+    assert "rewrote 3 pointer(s) across 3" in capsys.readouterr().out
+    assert store.load("Q3").sources == [f"{MOVED}:3"]
+    assert _ar(corpus, "validate") == 0
+
+
+def test_the_search_comes_after_the_move_and_cannot_fail_it(
+        corpus, store, capsys, monkeypatch):
+    from autoresearch import relocate
+
+    def broken(*args):
+        assert not (corpus.paths.memos / "q24-swarm.json").exists()
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(relocate, "_still_citing", broken)
+    assert _ar(corpus, *RUN) == 0
+    out = capsys.readouterr().out
+    assert "moved inbox/q24-swarm.json" in out
+    assert "not searched for the old path (PermissionError" in out
+
+
+def test_a_late_pointer_a_peer_has_locked_has_a_way_out(corpus, store, capsys, monkeypatch):
+    import shutil
+
+    from autoresearch import claims, render
+    from autoresearch.entries import Store
+    save, views = Store.save, render.write_views
+
+    def write_views(*args, **kwargs):
+        make_entry(Store(store.dir), "Q3", sources=["inbox/q24-swarm.json"])
+        monkeypatch.setattr(Store, "save", locked)
+        return views(*args, **kwargs)
+
+    def locked(self, entry, force=False):
+        raise claims.ClaimError("lock Q3.lock held by a peer")
+
+    monkeypatch.setattr(render, "write_views", write_views)
+    assert _ar(corpus, *RUN) == 2
+    assert f"copy {MOVED} back to inbox/q24-swarm.json and run" in capsys.readouterr().err
+    monkeypatch.undo()
+    assert Store.save is save
+    shutil.copy(corpus.paths.root / MOVED, corpus.paths.memos / "q24-swarm.json")
+    assert _ar(corpus, *RUN) == 0
+    assert store.load("Q3").sources == [MOVED]
+
+
+def _no_links(monkeypatch, meanwhile=lambda target: None):
+    from autoresearch import relocate
+
+    def link(source, target):
+        meanwhile(target)
+        raise OSError(45, "Operation not supported")
+    monkeypatch.setattr(relocate.os, "link", link)
+
+
+def test_a_disk_without_hard_links_still_moves_the_file(corpus, store, monkeypatch):
+    """exFAT refuses `link`; a plain move works there."""
+    blob = (corpus.paths.memos / "q24-swarm.json").read_bytes()
+    with monkeypatch.context() as patch:
+        _no_links(patch)
+        assert _ar(corpus, *RUN) == 0
+    assert (corpus.paths.root / MOVED).read_bytes() == blob
+    assert [p.name for p in (corpus.paths.root / MOVED).parent.iterdir()] == ["q24-swarm.json"]
+
+
+def test_without_hard_links_a_file_that_appeared_is_not_replaced(
+        corpus, store, capsys, monkeypatch):
+    with monkeypatch.context() as patch:
+        _no_links(patch, lambda target: target.write_text("a peer's"))
+        assert "could not copy" in _refused(corpus, store, capsys, *RUN[1:2])
+    assert (corpus.paths.root / MOVED).read_text() == "a peer's"
+
+
+def test_a_copy_left_by_a_dead_run_is_named_and_kept(corpus, capsys):
+    left = corpus.paths.root / "data/artifacts/inbox/.relocate.123.tmp"
+    left.parent.mkdir(parents=True)
+    left.write_text("half")
+    assert _ar(corpus, *RUN) == 0
+    assert "data/artifacts/inbox/.relocate.123.tmp" in capsys.readouterr().out
+    assert left.read_text() == "half"
 
 
 def test_a_source_that_cannot_be_removed_is_reported(corpus, store, capsys, monkeypatch):
@@ -535,7 +678,7 @@ def test_a_bare_move_is_not_guessed_at_and_the_remedy_works(corpus, store, capsy
     assert _ar(corpus, "validate") == 0
 
 
-@pytest.mark.parametrize("newer", ["filed", "amended", "closed"])
+@pytest.mark.parametrize("newer", ["filed", "amended", "amended by an older core", "closed"])
 def test_a_pointer_newer_than_the_move_is_not_taken_for_the_moved_file(
         corpus, store, capsys, newer):
     """The name was used again after the move, and that later file is lost."""
@@ -551,7 +694,9 @@ def test_a_pointer_newer_than_the_move_is_not_taken_for_the_moved_file(
             entry.created = AFTER
         else:
             entry.history.append(Event(
-                AFTER, "amend", "s", "set sources += ['inbox/q24-swarm.json']"))
+                AFTER, "amend", "s",
+                "set sources += ['inbox/q24-swarm.json']" if newer == "amended" else
+                "set sources=['inbox/q24-swarm.json'] (was [])"))
     store.save(entry)
     _refuses_the_gone_source(corpus, store, capsys, "Q2")
 
@@ -564,9 +709,9 @@ def test_a_move_to_another_place_proves_nothing_about_this_one(corpus, store, ca
     _refuses_the_gone_source(corpus, store, capsys, "Q2")
 
 
-def test_a_later_file_of_the_same_name_keeps_the_old_pointers_out(corpus, store, capsys):
-    """An older core left `inbox/x:12` behind when it moved x. Moving today's
-    x must not carry that pointer to a file it never meant."""
+def _reused(corpus, store):
+    """An older core moved the first file and left Q3's `x:12` behind; the name
+    is in use again, and Q4 cites the file of today."""
     _moved_by_an_older_core(corpus, store)
     entry = store.load("Q2")
     entry.result.memo = MOVED
@@ -574,14 +719,148 @@ def test_a_later_file_of_the_same_name_keeps_the_old_pointers_out(corpus, store,
     make_entry(store, "Q3", created=BEFORE, sources=["inbox/q24-swarm.json:12"])
     make_entry(store, "Q4", created=AFTER, sources=["inbox/q24-swarm.json"])
     (corpus.paths.memos / "q24-swarm.json").write_text("another file")
-    args = ("inbox/q24-swarm.json", "--to", "docs/second.json")
-    said = _refused(corpus, store, capsys, *args)
-    assert f"was moved to {MOVED} on 2026-03-01" in said and "Q3 cited it" in said
-    assert "Q4" not in said
+
+
+SECOND = ("inbox/q24-swarm.json", "--to", "docs/second.json")
+
+
+def test_a_later_file_of_the_same_name_keeps_the_old_pointers_out(corpus, store, capsys):
+    """Moving today's x must not carry an old pointer to a file it never meant."""
+    _reused(corpus, store)
+    said = _refused(corpus, store, capsys, *SECOND)
+    assert f"was moved to {MOVED} on 2026-03-01, and Q3 may cite it" in said
+    assert "a source (Q3)" in said and "a memo" not in said and "Q4" not in said
     assert _ar(corpus, "entry", "amend", "Q3", "--drop-source", "inbox/q24-swarm.json:12",
                "--source", f"{MOVED}:12") == 0
-    assert _ar(corpus, "relocate", *args, "--why", "why") == 0
+    assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
     assert store.load("Q4").sources == ["docs/second.json"]
+
+
+def test_a_source_that_means_todays_file_is_added_again(corpus, store, capsys):
+    """The other half of that remedy: the record then shows it to be newer."""
+    _reused(corpus, store)
+    pointer = "inbox/q24-swarm.json:12"
+    assert "is dropped and added as it is" in _refused(corpus, store, capsys, *SECOND)
+    assert _ar(corpus, "entry", "amend", "Q3", "--drop-source", pointer,
+               "--source", pointer) == 0
+    assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
+    assert store.load("Q3").sources == ["docs/second.json:12"]
+
+
+def test_a_memo_that_means_the_earlier_file_has_a_remedy_too(corpus, store, capsys):
+    """`ar entry amend` cannot change a memo; the message named nothing else."""
+    _reused(corpus, store)
+    entry = store.load("Q2")
+    entry.result.memo, entry.result.at = "inbox/q24-swarm.json", BEFORE
+    store.save(entry)
+    said = _refused(corpus, store, capsys, *SECOND)
+    assert "a memo (Q2): `ar close <id> --reopen --reopen-reason context --why" in said
+    assert f"--memo {MOVED} --summary" in said
+    assert _ar(corpus, "close", "Q2", "--reopen", "--reopen-reason", "context",
+               "--why", "its memo is the first file") == 0
+    assert "`ar claim <id>`" in said and _ar(corpus, "claim", "Q2") == 0
+    assert _ar(corpus, "close", "Q2", "confirmed", "--memo", MOVED,
+               "--evidence-class", "census", "--summary", "it held") == 0
+    assert _ar(corpus, "entry", "amend", "Q3", "--drop-source", "inbox/q24-swarm.json:12",
+               "--source", f"{MOVED}:12") == 0
+    assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
+    assert store.load("Q2").result.memo == MOVED
+    assert _ar(corpus, "validate") == 0
+
+
+@pytest.mark.parametrize("detail,carried", [
+    ("set sources=['inbox/q24-swarm.json'] (was [])", True),
+    ("set observed='x' (was ''), sources=['a.md', 'inbox/q24-swarm.json'] (was ['a.md'])", True),
+    ("set sources += ['inbox/q24-swarm.json']", True),
+    # The old pointer was there before, or the amend says nothing of it.
+    ("set sources=['inbox/q24-swarm.json', 'a.md'] (was ['inbox/q24-swarm.json'])", False),
+    ("set observed='see inbox/q24-swarm.json' (was '')", False),
+    ("set sources += ['a.md']", False)])
+def test_an_amend_of_any_core_shows_what_it_added(corpus, store, capsys, detail, carried):
+    """Older cores wrote `set sources=[...]`; 1,889 such lists are in the real
+    records, and only `sources +=` was read."""
+    from autoresearch.entries import Event
+    _reused(corpus, store)
+    entry = store.load("Q3")
+    entry.sources = ["inbox/q24-swarm.json"]
+    entry.history = [Event(AFTER, "amend", "s", detail)]
+    store.save(entry)
+    if carried:
+        assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
+        assert store.load("Q3").sources == ["docs/second.json"]
+    else:
+        assert "a source (Q3)" in _refused(corpus, store, capsys, *SECOND)
+
+
+@pytest.mark.parametrize("created,carried", [
+    ("2026-02-28", False), ("2026-03-01", False), ("2026-03-02", True)])
+def test_a_date_without_a_time_is_a_time(corpus, store, capsys, created, carried):
+    """YAML makes a date of it, and the day of the move itself is no proof."""
+    _reused(corpus, store)
+    path = store.path("Q4")
+    path.write_text(path.read_text().replace(f"'{AFTER}'", created, 1))
+    entry = store.load("Q3")
+    entry.sources = [MOVED]
+    store.save(entry)
+    assert str(store.load("Q4").created) == created
+    if carried:
+        assert _ar(corpus, "relocate", *SECOND, "--why", "why") == 0
+    else:
+        assert "a source (Q4)" in _refused(corpus, store, capsys, *SECOND)
+
+
+def _begun(corpus, monkeypatch):
+    """A run that died after its first entry."""
+    from autoresearch.entries import Store
+    real, saved = Store.save, []
+
+    def save(self, entry, force=False):
+        if saved:
+            raise Crash
+        saved.append(entry.id)
+        return real(self, entry, force)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "save", save)
+        with pytest.raises(Crash):
+            _ar(corpus, *RUN)
+
+
+@pytest.mark.parametrize("edited", ["inbox/q24-swarm.json", MOVED])
+@pytest.mark.parametrize("keep", ["inbox/q24-swarm.json", MOVED])
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_an_interrupted_run_whose_files_now_differ_has_a_way_out(
+        corpus, store, capsys, monkeypatch, edited, keep, elsewhere):
+    """"destination exists" was all it said, with half the pointers rewritten."""
+    root = corpus.paths.root
+    _begun(corpus, monkeypatch)
+    (root / edited).write_text("edited since")
+    args = [*RUN[1:2], *(["--to", "docs/other.json"] if elsewhere else [])]
+    said = _refused(corpus, store, capsys, *args)
+    assert "The record says that inbox/q24-swarm.json was moved" in said
+    assert "copy the one to keep over the other and run this again" in said
+    assert (f"with --to {MOVED}" in said) is elsewhere
+    kept = (root / keep).read_bytes()
+    for name in ("inbox/q24-swarm.json", MOVED):
+        (root / name).write_bytes(kept)
+    assert _ar(corpus, *RUN, "--to", MOVED) == 0
+    assert (store.load("Q1").sources, store.load("Q2").result.memo) == ([MOVED], MOVED)
+    assert (root / MOVED).read_bytes() == kept
+    assert not (root / "inbox/q24-swarm.json").exists()
+    assert _ar(corpus, "validate") == 0
+
+
+def test_a_copy_removed_after_an_interrupted_run_has_a_way_out(
+        corpus, store, capsys, monkeypatch):
+    import shutil
+    root = corpus.paths.root
+    _begun(corpus, monkeypatch)
+    (root / MOVED).unlink()
+    said = _refused(corpus, store, capsys, *RUN[1:2])
+    assert f"copy it to {MOVED} and run this again" in said
+    shutil.copy(root / "inbox/q24-swarm.json", root / MOVED)
+    assert _ar(corpus, *RUN) == 0
+    assert store.load("Q2").result.memo == MOVED
 
 
 def test_another_file_never_takes_the_place_of_a_moved_one(corpus, store, capsys):
@@ -606,6 +885,7 @@ def test_another_file_never_takes_the_place_of_a_moved_one(corpus, store, capsys
     ("a head count (inbox/x.md section 3) of the census", "a head count ({} section 3) of the census"),
     ('["inbox/x.md",/tmp/b.md]', '["{}",/tmp/b.md]'),
     ("It is in inbox/x.md.", "It is in {}."),
+    ("in inbox/x.md., or in inbox/x.md.; both", "in {}., or in {}.; both"),
     ("ROOT/inbox/x.md", "{}"),
     ("see ROOT/inbox/x.md:3", "see {}:3"),
     ("inbox/../inbox/x.md", "{}"),
@@ -666,11 +946,11 @@ def test_a_file_that_differs_by_case_does_not_hide_the_pointers(tmp_path, monkey
 
 def test_a_name_with_no_suffix_may_go_on_after_a_space(sandbox, store, capsys):
     (sandbox.paths.memos / "run").write_text("m")
-    texts = ["inbox/run notes.md", "inbox/run:3", "inbox/run"]
+    texts = ["inbox/run notes.md", "inbox/run:3", "inbox/run\nnext"]
     make_entry(store, "Q1", sources=texts)
     assert _ar(sandbox, "relocate", "inbox/run", "--why", "why") == 0
     new = "data/artifacts/inbox/run"
-    assert store.load("Q1").sources == ["inbox/run notes.md", f"{new}:3", new]
+    assert store.load("Q1").sources == ["inbox/run notes.md", f"{new}:3", f"{new}\nnext"]
     assert "Q1 (sources)" in capsys.readouterr().out
 
 
@@ -696,18 +976,22 @@ def test_an_inbox_that_is_a_link_keeps_its_pointers(sandbox, store, capsys, tmp_
 
 # -- what still cites the old path is named ------------------------------------
 
+def _checkout(root):
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+
+
 @pytest.mark.parametrize("git", [True, False])
 def test_what_is_not_rewritten_is_named(corpus, store, capsys, git):
-    import subprocess
-
     from autoresearch.entries import Event
     from autoresearch.runs import RunRecord, append
     root = corpus.paths.root
     if git:
-        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        _checkout(root)
     entry = store.load("Q1")
     entry.hypothesis = "As inbox/q24-swarm.json shows."
     store.save(entry)
+    make_entry(store, "Q5", hypothesis="inbox/q24-swarm.json again")
     for name in ("Q3", "Q4"):
         make_entry(store, name, history=[Event(
             BEFORE, "amend", "s", "set sources += ['inbox/q24-swarm.json']")])
@@ -728,12 +1012,31 @@ def test_what_is_not_rewritten_is_named(corpus, store, capsys, git):
 
     named = capsys.readouterr().out.split("still citing inbox/q24-swarm.json:\n")[1]
     assert {line.strip() for line in named.splitlines()} == {
-        "Q1 (hypothesis)", "the history of Q3, Q4", "docs/note.md:2", "data/runs/r.jsonl:1,3", "inbox/other.md:1",
-        "inbox/latest (a link to it)"}
+        "the text of Q1 (hypothesis), Q5 (hypothesis)", "the history of Q3, Q4",
+        "inbox/latest (a link to it)",
+        # Without git there is no list of files to search, and it says so.
+        *(("docs/note.md:2", "data/runs/r.jsonl:1,3", "inbox/other.md:1") if git else
+          ("run rows and documents were not searched for the old path "
+           f"({root} is not a git checkout)",))}
     assert {p: p.read_bytes() for p in before} == before
 
 
+def test_each_path_is_looked_up_once(corpus, store, monkeypatch):
+    """A ledger that says one path in every row took 15 seconds to search."""
+    from autoresearch import relocate
+    root, asked = corpus.paths.root, []
+    pointers = relocate._Pointers((corpus.paths.memos / "q24-swarm.json").resolve())
+    real = pointers.leads_here
+    monkeypatch.setattr(pointers, "leads_here",
+                        lambda path, **kw: asked.append(path) or real(path, **kw))
+    for row in range(50):
+        assert pointers.cited(f"row {row} of the ledger says inbox/q24-swarm.json", (root,))
+        assert not pointers.cited(f"row {row}, old/q24-swarm.json", (root,))
+    assert len(asked) == len(set(asked)) < 10
+
+
 def test_nothing_is_named_when_nothing_cites_the_old_path(corpus, capsys):
+    _checkout(corpus.paths.root)
     assert _ar(corpus, *RUN) == 0
     assert "still citing" not in capsys.readouterr().out
 
@@ -743,6 +1046,7 @@ def test_another_domains_record_is_named_from_a_member(sandbox, store, capsys):
     only the umbrella may write its own record."""
     from autoresearch.config import DomainConfig
     root = sandbox.paths.root
+    _checkout(root)
     text = (root / "domain.toml").read_text()
     member = root / "domains/a"
     for folder in ("inbox", "state/entries", "data/runs"):

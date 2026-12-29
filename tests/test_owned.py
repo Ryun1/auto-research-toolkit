@@ -332,6 +332,22 @@ def test_what_lies_inside_the_inbox_is_still_owned(sandbox):
         validate_output_path(root, "inbox/debt.md", Lanes(".*"), held)
 
 
+@pytest.mark.parametrize("folder", ["data", "data/artifacts", "inbox"])
+@pytest.mark.parametrize("table", ["evaluator", "holdout"])
+def test_what_scores_a_run_is_owned_whatever_it_holds(sandbox, table, folder):
+    """A list that says `data` means it: evidence there could move a score, or
+    show a slot the holdout."""
+    root = sandbox.paths.root
+    toml = root / "domain.toml"
+    toml.write_text(toml.read_text().replace(
+        "[commands]\n", '[commands]\nholdout = "bin/score"\n')
+        + f'\n[{table}]\nfiles = ["{folder}"]\n')
+    held = owned.paths(DomainConfig.load(root))
+    assert root / folder in held
+    with pytest.raises(SchemaError, match="overlaps coordinator state"):
+        validate_output_path(root, f"{folder}/new.md", Lanes(".*"), held)
+
+
 def test_the_records_own_directories_are_owned_wherever_they_lie(sandbox):
     """A setting is dropped, never the record: a domain that keeps its entries
     in the inbox may not have them written by a worker."""

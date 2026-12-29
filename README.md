@@ -469,7 +469,8 @@ again, finishes it.
 A pointer inside a longer source (`inbox/x.md:12`, `a.md; inbox/x.md s3`) is
 rewritten where it stands. What cites the old path elsewhere — an entry's prose,
 a run row's outputs, a document, another member's record — is left as it is and
-listed in the output; in a git checkout, files git ignores are not searched. If
+listed in the output; files git ignores are not searched, and outside a git
+checkout only the entries are. If
 the inbox file is gone while entries still cite it, the pointers are rewritten
 only where a `relocate` event shows that the file they mean went to that
 destination; otherwise the verb refuses and says how to vouch for it.

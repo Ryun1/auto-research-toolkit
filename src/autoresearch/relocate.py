@@ -45,7 +45,7 @@ from .runs import _overlaps, _spelling, _spellings, validate_output_path
 _BEFORE = re.compile(r"""[\s;,"'`(\[{<|]""")
 #: And right after it: `x.md:12`, `x.md#h`, `x.md)`, the full stop of a
 #: sentence. Anything else may continue the name: `x.md.bak`, `x.md~`.
-_AFTER = r"""[;,:#"'`)\]}>|]|\.?$|\.(?=[\s"'`)\]])"""
+_AFTER = r"""[;,:#"'`)\]}>|]|\.?$|\.(?=[\s;,:"'`)\]}>|])"""
 #: Citations that are only named may stand after more, and before more.
 _BEFORE_NAMED = re.compile(r"[^\w./~-]")
 _AFTER_NAMED = r"(?![\w/~-]|\.\w)"
@@ -95,12 +95,13 @@ class _Pointers:
 
     def __init__(self, src: pathlib.Path):
         self.src, self.spelled = src, _spelling(src)
+        self.spaced = re.search(r"\s", str(src)) is not None
         self.known: dict[tuple[pathlib.Path, str], bool] = {}
         name = "|".join(sorted({re.escape(unicodedata.normalize(form, src.name))
                                 for form in ("NFC", "NFD")}))
         # After a name with no suffix a space may be part of a longer one:
         # `inbox/run notes.md` is not `inbox/run`.
-        after = _AFTER + (r"|\s" if src.suffix else "")
+        after = _AFTER + (r"|\s" if src.suffix else r"|\n")
         self.whole = re.compile(f"(?:{name})(?={after})", re.IGNORECASE)
         self.named = re.compile(f"(?:{name}){_AFTER_NAMED}", re.IGNORECASE)
         try:
@@ -123,11 +124,13 @@ class _Pointers:
             return False
 
     @staticmethod
-    def _starts(before, text: str, at: int) -> list[int]:
+    def _starts(before, text: str, at: int, spaced: bool = True) -> list[int]:
         """Where a path that runs up to the name at `at` may begin, the
-        longest path first."""
+        longest path first. Unless `spaced`, it has no space in it."""
         floor = max(0, at - _REACH)
-        return [*([0] if floor == 0 else []),
+        if not spaced:
+            floor += max((m.end() for m in re.finditer(r"\s", text[floor:at])), default=0)
+        return [*([floor] if floor == 0 or not spaced else []),
                 *(m.end() for m in before.finditer(text, floor, at))]
 
     def _is_longer(self, text: str, at: int) -> bool:
@@ -161,7 +164,8 @@ class _Pointers:
         """Whether `text` names the file at all, in a form that is rewritten
         or not. A wrong yes costs a line of output, never a pointer.
 
-        A record says one path thousands of times, so each is looked up once."""
+        A record says one path thousands of times, so each is looked up once,
+        and without the prose before it, which is never the same twice."""
         def leads_here(base, name):
             if (base, name) not in self.known:
                 self.known[base, name] = self.leads_here(base / name, or_may=True)
@@ -171,7 +175,7 @@ class _Pointers:
             leads_here(base, text[start:match.end()])
             for match in self.named.finditer(text)
             if not self._is_longer(text, match.start())
-            for start in self._starts(_BEFORE_NAMED, text, match.start())
+            for start in self._starts(_BEFORE_NAMED, text, match.start(), self.spaced)
             for base in bases)
 
 
@@ -185,7 +189,14 @@ def _exists(path: pathlib.Path) -> bool:
 def _same(source: pathlib.Path, target: pathlib.Path) -> bool:
     """Byte for byte, and read now: the last look before the source goes."""
     filecmp.clear_cache()
-    return target.is_file() and filecmp.cmp(source, target, shallow=False)
+    try:
+        return target.is_file() and filecmp.cmp(source, target, shallow=False)
+    except FileNotFoundError:
+        if source.exists():
+            return False
+        raise AutoresearchError(
+            f"{source} was removed by somebody else while it was being moved; run "
+            "the same command again, which says what is left to do") from None
 
 
 def _copy(source: pathlib.Path, target: pathlib.Path) -> None:
@@ -198,13 +209,20 @@ def _copy(source: pathlib.Path, target: pathlib.Path) -> None:
             shutil.copy2(source, temporary)
             with temporary.open("rb") as stream:
                 os.fsync(stream.fileno())       # the source is about to go
-            os.link(temporary, target)
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                raise
+            except OSError:                     # a disk with no hard links
+                if os.path.lexists(target):
+                    raise
+                os.rename(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
     except OSError as exc:
         raise AutoresearchError(
-            f"could not copy {source} to {target} ({exc}); it is where it was "
-            "and no pointer was changed") from exc
+            f"could not copy {source} to {target} ({exc}); no pointer was "
+            "changed and nothing was removed") from exc
 
 
 def _repoint(entry, pointers: _Pointers, root: pathlib.Path, new: str) -> dict[str, int]:
@@ -221,13 +239,17 @@ def _repoint(entry, pointers: _Pointers, root: pathlib.Path, new: str) -> dict[s
     return fields
 
 
-def _when(text: str) -> dt.datetime:
+def _when(value, last: bool = False) -> dt.datetime:
+    """A time of the record. YAML makes a date of an unquoted `2026-04-01`; it
+    began at midnight and, for `last`, lasted all day."""
     try:
-        at = dt.datetime.fromisoformat(text)
-    except (TypeError, ValueError):
+        at = dt.datetime.fromisoformat(str(value))
+    except ValueError:
         raise AutoresearchError(
-            f"{text!r} in the record is not a time, so it does not show which "
+            f"{value!r} in the record is not a time, so it does not show which "
             "file a pointer means") from None
+    if last and len(str(value)) <= len("2026-04-01"):
+        at += dt.timedelta(days=1)
     return at if at.tzinfo else at.replace(tzinfo=dt.UTC)
 
 
@@ -242,14 +264,34 @@ def _moves(entries, old: str) -> list[tuple[dt.datetime, str]]:
 
 
 def _is_older(entry, field: str, moved: dt.datetime, name: str) -> bool:
-    """Whether a pointer in `field` was recorded before `moved`. A newer one
-    means a later file of the same name."""
+    """Whether the record shows a pointer in `field` to be no newer than
+    `moved`. A newer one means a later file of the same name, so any amend
+    since that says the name leaves it open."""
     if field == "result.memo":
-        return _when(entry.result.at) <= moved
-    return _when(entry.created) <= moved and not any(
-        event.kind == "amend" and "sources +=" in event.detail
-        and name in event.detail and _when(event.at) >= moved
+        return _when(entry.result.at, last=True) <= moved
+    return _when(entry.created, last=True) <= moved and not any(
+        event.kind == "amend" and name in event.detail and _when(event.at) >= moved
         for event in entry.history)
+
+
+def _is_newer(entry, field: str, moved: dt.datetime, name: str) -> bool:
+    """Whether the record shows it to be newer. An amend shows that only by
+    adding the pointer; older cores wrote the whole list, before and after."""
+    if field == "result.memo":
+        return _when(entry.result.at) > moved
+    if _when(entry.created) > moved:
+        return True
+    for event in entry.history:
+        if event.kind != "amend" or _when(event.at) < moved:
+            continue
+        for added in re.findall(r"\bsources \+= (\[.*?\])", event.detail, re.DOTALL):
+            if name in added:
+                return True
+        for new, was in re.findall(r"\bsources=(\[.*?\]) \(was (\[.*?\])\)",
+                                   event.detail, re.DOTALL):
+            if name in new and name not in was:
+                return True
+    return False
 
 
 def _check_moved(entries, citing, source, src, target, old: str, new: str) -> None:
@@ -283,8 +325,23 @@ def _check_moved(entries, citing, source, src, target, old: str, new: str) -> No
         f"rewritten and the copy removed. If not, restore {old}, e.g. from git.")
 
 
+def _refuse_other_bytes(entries, target, old: str, new: str) -> None:
+    """Something else is at the destination: a file nobody meant to touch, or
+    this file, copied by a run that died and edited since."""
+    if target.is_dir():
+        raise AutoresearchError(f"destination exists: {new} is a directory")
+    moves = [when for when, where in _moves(entries, old) if where == new]
+    raise AutoresearchError(
+        f"destination exists: {new}, and it does not hold the bytes of {old}.\n"
+        + (f"The record says that {old} was moved there on {moves[0]:%Y-%m-%d}. "
+           if moves else "")
+        + f"If a run that was interrupted began this relocation, one of the two "
+        "was edited since: copy the one to keep over the other and run this "
+        f"again. If {old} is another file, pass --to another path")
+
+
 def _check_reused(entries, citing, root, src, target, old: str, new: str) -> None:
-    """The source is there: refuse where a pointer means an earlier file of
+    """The source is there: refuse where a pointer may mean an earlier file of
     this name. A core that knew no `inbox/x.md:12` left such pointers behind
     when it moved `inbox/x.md`; they are not about the `inbox/x.md` of today."""
     moves = _moves(entries, old)
@@ -296,14 +353,34 @@ def _check_reused(entries, citing, root, src, target, old: str, new: str) -> Non
     if not moves or moves[0][1] == new or _same(src, root / moves[0][1]):
         return
     when, where = moves[0]
-    older = [entry.id for entry, fields in citing
-             if any(_is_older(entry, field, when, src.name) for field in fields)]
-    if older:
-        raise AutoresearchError(
-            f"an earlier {old} was moved to {where} on {when:%Y-%m-%d}, and "
-            f"{', '.join(older)} cited it before that, so what they cite is not "
-            "this file. Point them at the file they mean first: "
-            "`ar entry amend <id> --drop-source <old> --source <new>`")
+    doubtful = {"sources": [], "result.memo": []}
+    for entry, fields in citing:
+        for field in fields:
+            if not _is_newer(entry, field, when, src.name):
+                doubtful[field].append(entry.id)
+    if not any(doubtful.values()):
+        return
+    there = (root / where).is_file()
+    said = [
+        f"The record says that {old} was moved to {where} on {when:%Y-%m-%d}, and "
+        f"{', '.join(dict.fromkeys(sum(doubtful.values(), [])))} may cite it from "
+        "before that. " + ("The two files now differ." if there else
+                           f"{where} is gone: restore it first, e.g. from git."),
+        "If that relocation was interrupted and one of the two was edited since, "
+        "copy the one to keep over the other and run this again with "
+        f"--to {where}.",
+        f"If {old} is another file, first point these at the file they mean:"]
+    if ids := doubtful["sources"]:
+        said.append(
+            f"  a source ({', '.join(ids)}): `ar entry amend <id> --drop-source "
+            f"<old> --source <new>`; one that means today's {old} is dropped and "
+            "added as it is")
+    if ids := doubtful["result.memo"]:
+        said.append(
+            f"  a memo ({', '.join(ids)}): `ar close <id> --reopen "
+            f"--reopen-reason context --why ...`, `ar claim <id>`, then `ar close "
+            f"<id> <verdict> --memo {where} --summary ...`")
+    raise AutoresearchError("\n".join(said))
 
 
 def _strings(value):
@@ -314,41 +391,31 @@ def _strings(value):
             yield from _strings(item)
 
 
-def _files_naming(top: pathlib.Path, name: str) -> list[pathlib.Path]:
-    """The files below `top` that hold `name`: what git tracks or would add,
-    or without git everything outside a hidden directory."""
+def _files_naming(top: pathlib.Path, name: str) -> list[pathlib.Path] | None:
+    """The files below `top` that hold `name`, of those git tracks or would
+    add; None where git cannot say."""
     forms = sorted({unicodedata.normalize(form, name) for form in ("NFC", "NFD")})
     try:
         proc = subprocess.run(
             ["git", "grep", "-lzIiF", "--untracked",
              *(part for form in forms for part in ("-e", form))],
             cwd=top, capture_output=True)
-        if proc.returncode in (0, 1):
-            return sorted(top / os.fsdecode(n) for n in proc.stdout.split(b"\0") if n)
     except OSError:                             # no git on this machine
-        pass
-    wanted = re.compile(b"|".join(re.escape(form.encode()) for form in forms),
-                        re.IGNORECASE)
-    out = []
-    for folder, below, names in os.walk(top):
-        below[:] = [n for n in below if not n.startswith(".")]
-        for path in (pathlib.Path(folder, n) for n in names):
-            try:
-                if path.is_file() and wanted.search(path.read_bytes()):
-                    out.append(path)
-            except OSError:
-                continue
-    return sorted(out)
+        return None
+    if proc.returncode not in (0, 1):           # not a checkout
+        return None
+    return sorted(top / os.fsdecode(n) for n in proc.stdout.split(b"\0") if n)
 
 
-def _still_citing(config, entries, pointers: _Pointers) -> list[str]:
+def _still_citing(config, entries, pointers: _Pointers) -> tuple[list[str], str]:
     """What names the old path once every pointer is rewritten: the entries'
-    other text, then each file of the workspace with its lines.
+    other text, then each file of the workspace with its lines. And why the
+    files were not searched, where they were not.
 
     An entry's `relocate` events name it for good, and are how a later run
-    knows where it went; the views are about to be rendered."""
+    knows where it went; the views are rendered from the entries."""
     root = config.paths.root
-    out, past = [], []
+    out, texts, past = [], [], []
     for entry in entries:
         data = entry.to_dict()
         data["history"] = [event for event in data.get("history", [])
@@ -358,13 +425,16 @@ def _still_citing(config, entries, pointers: _Pointers) -> list[str]:
         if fields == ["history"]:
             past.append(entry.id)
         elif fields:
-            out.append(f"{entry.id} ({', '.join(fields)})")
+            texts.append(f"{entry.id} ({', '.join(fields)})")
+    if texts:
+        out.append(f"the text of {', '.join(texts)}")
     if past:                    # append-only, so there is nothing to do about it
         out.append(f"the history of {', '.join(past)}")
     skipped = [config.paths.entries, pointers.src,
                *(root / view for view in render.view_paths(config))]
     top = config.umbrella_root or root
-    for path in _files_naming(top, pointers.src.name):
+    found = _files_naming(top, pointers.src.name)
+    for path in found or []:
         if (any(_under(path, other) for other in skipped)
                 or not _KEPT_FOR_ITSELF.isdisjoint(path.relative_to(top).parts)):
             continue
@@ -382,9 +452,10 @@ def _still_citing(config, entries, pointers: _Pointers) -> list[str]:
             more = f" and {len(lines) - 5} more" if len(lines) > 5 else ""
             out.append(f"{os.path.relpath(path, root)}:{','.join(lines[:5])}{more}")
     inbox = config.paths.memos
-    return out + [f"{os.path.relpath(path, root)} (a link to it)"
-                  for path in sorted(inbox.rglob("*"))
-                  if path.is_symlink() and pointers.leads_here(path)]
+    out += [f"{os.path.relpath(path, root)} (a link to it)"
+            for path in sorted(inbox.rglob("*"))
+            if path.is_symlink() and pointers.leads_here(path)]
+    return out, "" if found is not None else f"{top} is not a git checkout"
 
 
 def relocate(config, source: str, dest: str | None, session: str, why: str) -> dict:
@@ -419,8 +490,13 @@ def relocate(config, source: str, dest: str | None, session: str, why: str) -> d
     target = _on_disk(root, target)
     new_rel = target.relative_to(root).as_posix()
     # The same bytes under the new name are an interrupted run's copy.
+    store = Store(config.paths.entries)
+    # An inbox that is a link out of the domain is cited by the link's name.
+    listed = config.paths.memos / src.relative_to(inbox)
+    old = src if _under(src, root) else listed
+    old_rel = (old.relative_to(root) if _under(old, root) else old).as_posix()
     if not gone and target.exists() and not _same(src, target):
-        raise AutoresearchError(f"destination exists: {new_rel}")
+        _refuse_other_bytes(store.all(), target, old_rel, new_rel)
     # Folded, not asked of the disk: the destination does not exist yet, and
     # `INBOX/` made beside `inbox/` on Linux is one directory on a Mac.
     if _overlaps(_spellings(target), _spellings(inbox)):
@@ -440,11 +516,6 @@ def relocate(config, source: str, dest: str | None, session: str, why: str) -> d
             f"{nearest.relative_to(root)} is a file, so nothing can be moved "
             "below it")
 
-    store = Store(config.paths.entries)
-    # An inbox that is a link out of the domain is cited by the link's name.
-    listed = config.paths.memos / src.relative_to(inbox)
-    old = src if _under(src, root) else listed
-    old_rel = (old.relative_to(root) if _under(old, root) else old).as_posix()
     pointers = _Pointers(src)
     entries = store.all()
     citing = [(entry, fields) for entry in entries
@@ -457,9 +528,9 @@ def relocate(config, source: str, dest: str | None, session: str, why: str) -> d
             _copy(src, target)
 
     # Past every refusal: rewrite, then re-render, then remove the source.
-    # Twice, because a peer may file a pointer while the first pass runs.
-    count, touched = 0, set()
-    for _ in range(2):
+    def rewrite(hint: str) -> dict[str, int]:
+        """Every pointer the store holds now, and how many in each entry."""
+        done = {}
         for entry in store.all():
             fields = _repoint(entry, pointers, root, new_rel)
             if not fields:
@@ -473,27 +544,50 @@ def relocate(config, source: str, dest: str | None, session: str, why: str) -> d
             except AutoresearchError as exc:
                 raise AutoresearchError(
                     f"{exc}\nNot every pointer to {old_rel} is rewritten yet; "
-                    + ("" if gone else "the file is kept under both names. ")
-                    + "Run the same command again to finish") from exc
-            count += sum(fields.values())
-            touched.add(entry.id)
-    entries = store.all()
-    still = _still_citing(config, entries, pointers)
-    render.write_views(config, entries, leaving=listed)
+                    f"{hint}") from exc
+            done[entry.id] = sum(fields.values())
+        return done
+
+    again = "run the same command again to finish"
+    counts = rewrite(again if gone else f"the file is kept under both names: {again}")
+    render.write_views(config, store.all(), leaving=listed)
     if not gone:
-        if not _same(src, target):
-            raise AutoresearchError(
-                f"{old_rel} changed while it was being moved, so it is kept. "
-                f"The record cites {new_rel}, which holds the earlier bytes: "
-                f"bring it up to date and run the same command again")
+        _remove(src, target, old_rel, new_rel)
+        # What a peer filed since the first pass read the store cites a file
+        # that was there. This pass is short, unlike the search below.
+        if late := rewrite(f"the file is moved: copy {new_rel} back to {old_rel} "
+                           f"and {again}"):
+            counts = {id: counts.get(id, 0) + late.get(id, 0) for id in {**counts, **late}}
+            render.write_views(config, store.all())
+    try:
+        still, unsearched = _still_citing(config, store.all(), pointers)
+    except Exception as exc:        # the move is done, whatever the search meets
+        still, unsearched = [], f"{type(exc).__name__}: {exc}"
+    return {"from": old_rel, "to": new_rel, "moved": not gone,
+            "pointers": sum(counts.values()), "entries": sorted(counts),
+            "citing": still, "unsearched": unsearched,
+            "leftover": [path.relative_to(root).as_posix()
+                         for path in sorted(target.parent.glob(".relocate.*.tmp"))]}
+
+
+def _remove(src: pathlib.Path, target: pathlib.Path, old: str, new: str) -> None:
+    """Remove the source, if both files are still what was copied."""
+    again = "run the same command again to finish"
+    if _same(src, target):
         try:
-            src.unlink()
+            src.unlink(missing_ok=True)
         except OSError as exc:
             raise AutoresearchError(
-                f"{old_rel} could not be removed ({exc}). The record cites the "
-                f"copy at {new_rel}; run the same command again to finish") from exc
-    return {"from": old_rel, "to": new_rel, "moved": not gone,
-            "pointers": count, "entries": sorted(touched), "citing": still}
+                f"{old} could not be removed ({exc}). The record cites the copy "
+                f"at {new}; {again}") from exc
+        return
+    if not target.is_file():
+        raise AutoresearchError(
+            f"{new} was removed by somebody else while {old} was being moved, and "
+            f"the record cites it: copy {old} to {new} and {again}")
+    raise AutoresearchError(
+        f"{old} changed while it was being moved, or {new} did, so both are kept. "
+        f"The record cites {new}: copy the one to keep over the other and {again}")
 
 
 def _command(args):
@@ -509,6 +603,12 @@ def _command(args):
         print(f"not rewritten, still citing {result['from']}:")
         for line in result["citing"]:
             print(f"  {line}")
+    if result["unsearched"]:
+        print("run rows and documents were not searched for the old path "
+              f"({result['unsearched']})")
+    if result["leftover"]:
+        print("left by a run of this verb that died, or is still running: "
+              + ", ".join(result["leftover"]))
     return 0
 
 
